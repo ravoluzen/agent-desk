@@ -1,0 +1,1550 @@
+import { atom, read, update } from 'claude-code'
+import type { EngineInterface, Register, RenderChildren, Space } from 'claude-code'
+
+import type {
+  Brief,
+  Card,
+  Decision,
+  DeskEvent,
+  DeskSession,
+  DeskStatus,
+  Note,
+  Range,
+  Snapshot,
+  View,
+} from '../types'
+
+// The desk lists every Claude Code session on this machine from the last 7
+// days, read from the transcripts in ~/.claude/projects. Sessions that load
+// this mod also write their tool calls and a heartbeat to $.store, which all
+// sessions share: that is what makes live activity, holds and decisions work.
+const DESK = 'agent-desk'
+const HOLD_PANE = 'hold-'
+const SESSION_KEY = 'session:'
+const DECISION_KEY = 'decision:'
+const BRIEF_KEY = 'brief:'
+const NOTES_KEY = 'notes'
+const HELD_KEY = 'held'
+const HIDDEN_KEY = 'hidden'
+const MINUTE_MS = 60 * 1000
+const DAY_MS = 24 * 60 * MINUTE_MS
+const KEEP_MS = 7 * DAY_MS
+// Icon buttons draw a 22 by 18 SVG. An SVG is drawn as an image, so it cannot take the theme's text
+// colour: a mid grey reads on light and dark alike.
+const ICON_GREY = '#767676'
+const icon = (body: string) => `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'>${body}</svg>`
+// The time filters, in order. `earlier` heads the sessions not working or waiting on you.
+type RangeOption = { key: Range; label: string; phrase: string; earlier: string }
+const WEEK: RangeOption = { key: 'week', label: 'Last week', phrase: 'active in the last week', earlier: 'EARLIER THIS WEEK' }
+const RANGES: RangeOption[] = [
+  { key: 'now', label: 'Active now', phrase: 'open now', earlier: 'OPEN · IDLE' },
+  { key: 'today', label: 'Today', phrase: 'active today', earlier: 'EARLIER TODAY' },
+  { key: '3d', label: 'Last 3 days', phrase: 'active in the last 3 days', earlier: 'EARLIER · LAST 3 DAYS' },
+  WEEK,
+]
+const POLL_MS = 1500
+const SCAN_MS = 15 * 1000
+const BEAT_MS = 30 * 1000
+const LIVE_MS = 90 * 1000
+const WORKING_MS = 45 * 1000
+const BRIEF_RETRY_MS = 5 * MINUTE_MS
+const TAIL_BYTES = 512 * 1024
+const BRIEFS_PER_SCAN = 2
+const EVENTS_KEPT = 40
+const EVENTS_SHOWN = 10
+const NOTES_KEPT = 300
+// ponytail: fixed list of tools that change things; widen it if a hold should also stop MCP writes.
+const GATED = new Set(['Bash', 'Edit', 'Write', 'NotebookEdit', 'MultiEdit'])
+
+const COLOUR: Record<DeskStatus, string> = {
+  running: 'claude',
+  waiting: 'permission',
+  done: 'success',
+  error: 'error',
+  denied: 'warning',
+}
+const MARK: Record<DeskStatus, string> = {
+  running: '▸',
+  waiting: '‖',
+  done: '✓',
+  error: '✗',
+  denied: '⊘',
+}
+
+// Background tints, 8-digit hex: translucent, so one value reads on light and dark themes.
+const TINT = {
+  card: '#80808012',
+  cardHover: '#8080801c',
+  neutral: '#80808024',
+  button: '#8080801c',
+  buttonHover: '#8080802c',
+  permission: '#5769f71f',
+  warning: '#e0a8221f',
+  // A quiet button's hover on a note: the note's amber a step darker, as grey looked muddy on it.
+  warningHover: '#e0a82240',
+}
+type Tone = keyof typeof TINT
+
+const EMPTY: Snapshot = {
+  self: '',
+  cards: [],
+  pending: [],
+  notes: [],
+  held: [],
+  hidden: {},
+  minute: 0,
+}
+const snapshot = atom({ plugin: 'agent-desk', key: 'snapshot' } as const, EMPTY, {
+  shape: 'snapshot-2',
+})
+const view = atom(
+  { plugin: 'agent-desk', key: 'view' } as const,
+  { drafts: {}, open: {} } as View,
+  { shape: 'view-1' },
+)
+
+type Dollar = EngineInterface
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Row = Record<string, any>
+
+// What the tail of one transcript says about its session.
+type Transcript = {
+  sid: string
+  mtime: number
+  cwd: string
+  entrypoint: string
+  title: string
+  lastAsk: string
+  lastReply: string
+  replyKey: string
+  context: string
+}
+
+// The desktop app's own record of a session: its title and its post-turn status.
+type DesktopRecord = {
+  desktopId: string
+  title: string
+  status: string
+  needsAction: string
+  isArchived: boolean
+}
+
+let lastDrawn = ''
+let label = ''
+let home = ''
+let editor = ''
+let isBusy = false
+let isBriefing = false
+let lastScan = 0
+let lastBeat = 0
+const transcripts = new Map<string, Transcript>()
+// The desktop app keeps the element holding focus in view whenever the desk redraws, so a clicked
+// button pulled the pane back to it as session updates redrew the desk while you scrolled away. When
+// you scroll, that element is drawn under a new key: it leaves the tree and focus goes with it.
+let focusedKey: string | undefined
+const focusDrops = new Map<string, number>()
+const focusKey = (key: string) => {
+  const n = focusDrops.get(key)
+  return n === undefined ? key : `${key}~${n}`
+}
+const desktopFiles = new Map<string, { mtime: number; record: DesktopRecord; cliIds: string[] }>()
+
+// Read-modify-write that survives other sessions writing the same key.
+// Resolves whether this call wrote.
+async function change<T>(
+  $: Dollar,
+  key: string,
+  fn: (value: T | undefined) => T | undefined,
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const got = (await $.store.get(key, { isVersioned: true })) as
+      | { value: T | undefined; version: number }
+      | undefined
+    const value = fn(got?.value)
+    if (value === undefined) return false
+    // An engine without versioned reads answers undefined: write plainly there.
+    if (got === undefined) {
+      await $.store.set(key, value as never)
+
+      return true
+    }
+    const { isSet } = await $.store.set(key, value as never, { ifVersion: got.version })
+    if (isSet) return true
+  }
+
+  return false
+}
+
+function summarise(e: unknown): string {
+  const input = e as Record<string, unknown>
+  const pick =
+    input.command ??
+    input.file_path ??
+    input.notebook_path ??
+    input.pattern ??
+    input.url ??
+    input.query ??
+    input.description ??
+    input.prompt ??
+    ''
+
+  return typeof pick === 'string' ? pick.replace(/\s+/g, ' ').slice(0, 120) : ''
+}
+
+function oneLine(text: string, max: number): string {
+  const flat = text.replace(/[*`#>_]+/g, '').replace(/\s+/g, ' ').trim()
+
+  return flat.length > max ? flat.slice(0, max - 1) + '…' : flat
+}
+
+function ago(ms: number): string {
+  const s = Math.max(0, Math.round(ms / 1000))
+  if (s < 60) return 'just now'
+  if (s < 3600) return `${Math.round(s / 60)}m ago`
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`
+
+  return `${Math.round(s / 86400)}d ago`
+}
+
+function appName(entrypoint: string): string | undefined {
+  if (entrypoint === 'claude-desktop') return 'Desktop app'
+  if (entrypoint === 'claude-vscode') return editor
+  if (entrypoint === 'cli') return 'Terminal'
+  // Scripted and SDK runs (`claude -p`) are not sessions anyone comes back to;
+  // '' is a transcript too new to say which it is yet.
+  if (entrypoint === '' || entrypoint.startsWith('sdk')) return undefined
+
+  return entrypoint
+}
+
+// The words a person or the agent wrote in a row; '' for tool traffic and for
+// harness-wrapped rows (<command-name>, <system-reminder>, notifications).
+function textOf(row: Row): string {
+  if (row.type !== 'user' && row.type !== 'assistant') return ''
+  if (row.isMeta === true || row.isSidechain === true) return ''
+  const content = row.message?.content
+  const text =
+    typeof content === 'string'
+      ? content
+      : Array.isArray(content)
+        ? content
+            .filter((b: Row) => b?.type === 'text' && typeof b.text === 'string')
+            .map((b: Row) => b.text as string)
+            .join('\n')
+        : ''
+  const clean = text.trim()
+
+  return clean.startsWith('<') ? '' : clean
+}
+
+function parseTail(sid: string, mtime: number, text: string, isCut: boolean, before?: Transcript): Transcript {
+  const lines = text.split('\n')
+  if (isCut) lines.shift()
+  const found: Transcript = {
+    sid,
+    mtime,
+    cwd: before?.cwd ?? '',
+    entrypoint: before?.entrypoint ?? '',
+    title: '',
+    lastAsk: before?.lastAsk ?? '',
+    lastReply: '',
+    replyKey: '',
+    context: '',
+  }
+  let aiTitle = ''
+  let customTitle = ''
+  const turns: string[] = []
+  for (const line of lines) {
+    if (line === '') continue
+    let row: Row
+    try {
+      row = JSON.parse(line) as Row
+    } catch {
+      continue
+    }
+    if (typeof row.cwd === 'string') found.cwd = row.cwd
+    if (typeof row.entrypoint === 'string') found.entrypoint = row.entrypoint
+    if (row.type === 'ai-title' && typeof row.aiTitle === 'string') aiTitle = row.aiTitle
+    if (row.type === 'custom-title' && typeof row.customTitle === 'string') customTitle = row.customTitle
+    if (row.type === 'last-prompt' && typeof row.lastPrompt === 'string') found.lastAsk = row.lastPrompt
+    const words = textOf(row)
+    if (words === '') continue
+    if (row.type === 'user') {
+      found.lastAsk = words
+      turns.push(`USER: ${words.slice(0, 800)}`)
+    } else {
+      found.lastReply = words
+      found.replyKey = String(row.uuid ?? '')
+      turns.push(`AGENT: ${words.slice(0, 1200)}`)
+    }
+  }
+  found.title = customTitle || aiTitle || (before?.title ?? '')
+  found.context = turns.slice(-6).join('\n\n').slice(-6000)
+
+  return found
+}
+
+async function scanTranscripts($: Dollar, now: number): Promise<void> {
+  const root = (await $.session.info()).configRoot ?? `${home}/.claude`
+  const projects = `${root}/projects`
+  if ((await $.fs.exists(projects)) === false) return
+  const seen = new Set<string>()
+  for (const dir of await $.fs.list(projects)) {
+    if (dir.kind !== 'dir') continue
+    for (const file of await $.fs.list(`${projects}/${dir.name}`)) {
+      if (file.kind !== 'file' || file.name.endsWith('.jsonl') === false) continue
+      if (file.mtimeMs < now - KEEP_MS) continue
+      const path = `${projects}/${dir.name}/${file.name}`
+      seen.add(path)
+      const before = transcripts.get(path)
+      if (before?.mtime === file.mtimeMs) continue
+      const offset = Math.max(0, file.size - TAIL_BYTES)
+      const text = await $.fs.read(path, { offset, length: TAIL_BYTES })
+      transcripts.set(path, parseTail(file.name.slice(0, -'.jsonl'.length), file.mtimeMs, text, offset > 0, before))
+    }
+  }
+  for (const path of [...transcripts.keys()]) {
+    if (seen.has(path) === false) transcripts.delete(path)
+  }
+}
+
+// ponytail: reads the desktop app's private session files for titles and its
+// post-turn status; if the app changes that format, cards fall back to the
+// transcript's own title and the model-written summary.
+async function scanDesktop($: Dollar): Promise<void> {
+  const base = `${home}/Library/Application Support/Claude/claude-code-sessions`
+  if ((await $.fs.exists(base)) === false) return
+  const seen = new Set<string>()
+  for (const account of await $.fs.list(base)) {
+    if (account.kind !== 'dir') continue
+    for (const org of await $.fs.list(`${base}/${account.name}`)) {
+      if (org.kind !== 'dir') continue
+      for (const file of await $.fs.list(`${base}/${account.name}/${org.name}`)) {
+        if (file.kind !== 'file' || file.name.startsWith('local_') === false) continue
+        const path = `${base}/${account.name}/${org.name}/${file.name}`
+        seen.add(path)
+        if (desktopFiles.get(path)?.mtime === file.mtimeMs) continue
+        try {
+          const d = JSON.parse(await $.fs.read(path)) as Row
+          desktopFiles.set(path, {
+            mtime: file.mtimeMs,
+            cliIds: [d.cliSessionId, d.lastAssistantCliSessionId].filter(
+              (id): id is string => typeof id === 'string',
+            ),
+            record: {
+              desktopId: String(d.sessionId ?? ''),
+              title: typeof d.title === 'string' ? d.title : '',
+              status: String(d.postTurnSummary?.status_detail ?? ''),
+              needsAction: String(d.postTurnSummary?.needs_action ?? ''),
+              isArchived: d.isArchived === true,
+            },
+          })
+        } catch {
+          continue
+        }
+      }
+    }
+  }
+  for (const path of [...desktopFiles.keys()]) {
+    if (seen.has(path) === false) desktopFiles.delete(path)
+  }
+}
+
+async function sessionLabel($: Dollar, sid: string): Promise<string> {
+  if (label === '') {
+    const cwd = await $.session.cwd()
+    label = `${cwd.split('/').filter(Boolean).at(-1) ?? cwd} · ${sid.slice(0, 6)}`
+  }
+
+  return label
+}
+
+async function recordEvent($: Dollar, sid: string, event: DeskEvent): Promise<void> {
+  const name = await sessionLabel($, sid)
+  const now = await $.clock.now()
+  await change<DeskSession>($, SESSION_KEY + sid, s => ({
+    sid,
+    label: name,
+    updatedAt: now,
+    seenAt: now,
+    events: [...(s?.events ?? []).filter(one => one.id !== event.id), event].slice(-EVENTS_KEPT),
+  }))
+}
+
+async function patchEvent($: Dollar, sid: string, id: string, fields: Partial<DeskEvent>): Promise<void> {
+  const now = await $.clock.now()
+  await change<DeskSession>($, SESSION_KEY + sid, s =>
+    s === undefined
+      ? undefined
+      : {
+          ...s,
+          updatedAt: now,
+          events: s.events.map(one => (one.id === id ? { ...one, ...fields } : one)),
+        },
+  )
+}
+
+async function beat($: Dollar, seenAt: number): Promise<void> {
+  const sid = await $.session.id()
+  const name = await sessionLabel($, sid)
+  const now = await $.clock.now()
+  await change<DeskSession>($, SESSION_KEY + sid, s => ({
+    sid,
+    label: name,
+    updatedAt: s?.updatedAt ?? now,
+    seenAt,
+    events: s?.events ?? [],
+  }))
+}
+
+// Writes a one-line "where it was left" for idle sessions whose last reply has
+// no summary yet. A claim in $.store keeps two desks from writing the same one.
+async function writeBriefs($: Dollar, cards: Card[], briefs: Record<string, Brief>): Promise<void> {
+  const now = await $.clock.now()
+  const bySid = new Map([...transcripts.values()].map(t => [t.sid, t]))
+  const due = cards
+    .filter(c => {
+      const t = bySid.get(c.sid)
+      const b = briefs[c.sid]
+
+      return (
+        t !== undefined &&
+        t.replyKey !== '' &&
+        c.isWorking === false &&
+        b?.key !== t.replyKey &&
+        (b?.pendingAt ?? 0) < now - BRIEF_RETRY_MS
+      )
+    })
+    .slice(0, BRIEFS_PER_SCAN)
+  for (const c of due) {
+    const t = bySid.get(c.sid)
+    if (t === undefined) continue
+    const isClaimed = await change<Brief>($, BRIEF_KEY + c.sid, cur =>
+      cur?.key === t.replyKey || (cur?.pendingAt ?? 0) >= now - BRIEF_RETRY_MS
+        ? undefined
+        : { key: cur?.key ?? '', text: cur?.text ?? '', pendingAt: now },
+    )
+    if (isClaimed === false) continue
+    const reply = await $.model.complete({
+      model: 'haiku',
+      maxTokens: 120,
+      system: 'You write one-line status notes for a developer dashboard that lists their coding-agent sessions.',
+      prompt:
+        `Session: ${c.title}\nProject: ${c.project}\n\nThe end of the conversation, oldest first:\n\n${t.context}\n\n` +
+        'In at most 30 words, say where this work was left: what got done, and what is still open or waiting on the user. ' +
+        'Plain text, no preamble, no quotes.',
+    })
+    const text = reply.isAnswered ? oneLine(reply.text, 240) : ''
+    await $.store.set(BRIEF_KEY + c.sid, { key: t.replyKey, text } as never)
+  }
+}
+
+async function refresh($: Dollar): Promise<void> {
+  if (isBusy) return
+  isBusy = true
+  try {
+    const self = await $.session.id()
+    const now = await $.clock.now()
+    if (now - lastBeat > BEAT_MS) {
+      lastBeat = now
+      await beat($, now)
+    }
+    if (now - lastScan > SCAN_MS) {
+      lastScan = now
+      await scanTranscripts($, now)
+      await scanDesktop($)
+    }
+
+    const desks = new Map<string, DeskSession>()
+    const pending: Decision[] = []
+    const briefs: Record<string, Brief> = {}
+    for (const key of await $.store.keys()) {
+      if (key.startsWith(SESSION_KEY)) {
+        const s = (await $.store.get(key)) as DeskSession | undefined
+        if (s === undefined) continue
+        if (s.sid !== self && now - Math.max(s.updatedAt, s.seenAt ?? 0) > KEEP_MS) {
+          await $.store.delete(key)
+          continue
+        }
+        desks.set(s.sid, s)
+      } else if (key.startsWith(DECISION_KEY)) {
+        const d = (await $.store.get(key)) as Decision | undefined
+        if (d === undefined) continue
+        if (now - d.at > DAY_MS) {
+          await $.store.delete(key)
+          continue
+        }
+        if (d.verdict === undefined) pending.push(d)
+      } else if (key.startsWith(BRIEF_KEY)) {
+        const b = (await $.store.get(key)) as Brief | undefined
+        if (b !== undefined) briefs[key.slice(BRIEF_KEY.length)] = b
+      }
+    }
+
+    const desktop = new Map<string, DesktopRecord>()
+    for (const { record, cliIds } of desktopFiles.values()) {
+      for (const id of cliIds) desktop.set(id, record)
+    }
+
+    const cards: Card[] = []
+    const listed = new Set<string>()
+    for (const t of transcripts.values()) {
+      const app = appName(t.entrypoint)
+      const d = desktop.get(t.sid)
+      if (app === undefined || d?.isArchived === true) continue
+      if (t.lastAsk === '' && t.title === '' && d === undefined) continue
+      const desk = desks.get(t.sid)
+      const last = desk?.events.at(-1)
+      const b = briefs[t.sid]
+      listed.add(t.sid)
+      cards.push({
+        sid: t.sid,
+        title: oneLine(d?.title || t.title || t.lastAsk || 'Untitled session', 90),
+        project: t.cwd.split('/').filter(Boolean).at(-1) ?? '',
+        cwd: t.cwd,
+        app,
+        lastAt: Math.max(t.mtime, desk?.updatedAt ?? 0),
+        lastAsk: oneLine(t.lastAsk, 200),
+        brief: d?.status || b?.text || oneLine(t.lastReply, 240),
+        needsAction: d?.needsAction ?? '',
+        isLive: t.sid === self || (desk?.seenAt ?? 0) > now - LIVE_MS,
+        isWorking: now - t.mtime < WORKING_MS || last?.status === 'running' || last?.status === 'waiting',
+        hasDesk: desk !== undefined,
+        desktopId: d?.desktopId || undefined,
+        events: desk?.events ?? [],
+      })
+    }
+    // A session that reports to the desk but whose transcript is not on this
+    // machine's disk (another config dir) still gets a card.
+    for (const desk of desks.values()) {
+      if (listed.has(desk.sid)) continue
+      const last = desk.events.at(-1)
+      cards.push({
+        sid: desk.sid,
+        title: desk.label,
+        project: desk.label.split(' · ')[0] ?? '',
+        cwd: '',
+        app: '',
+        lastAt: desk.updatedAt,
+        lastAsk: '',
+        brief: '',
+        needsAction: '',
+        isLive: desk.sid === self || (desk.seenAt ?? 0) > now - LIVE_MS,
+        isWorking: last?.status === 'running' || last?.status === 'waiting',
+        hasDesk: true,
+        events: desk.events,
+      })
+    }
+    cards.sort((a, b) => b.lastAt - a.lastAt)
+
+    // Briefs for sessions that fell out of the week go with them.
+    for (const sid of Object.keys(briefs)) {
+      if (transcripts.size > 0 && cards.some(c => c.sid === sid) === false) {
+        await $.store.delete(BRIEF_KEY + sid)
+      }
+    }
+    const hidden = ((await $.store.get(HIDDEN_KEY)) as Record<string, number> | undefined) ?? {}
+    if (isBriefing === false) {
+      isBriefing = true
+      // Desktop-app sessions already carry the app's own status line.
+      const visible = cards.filter(c => (hidden[c.sid] ?? 0) < c.lastAt && (desktop.get(c.sid)?.status ?? '') === '')
+      void writeBriefs($, visible, briefs)
+        .catch(() => undefined)
+        .finally(() => {
+          isBriefing = false
+        })
+    }
+
+    const next: Snapshot = {
+      self,
+      cards,
+      pending,
+      notes: ((await $.store.get(NOTES_KEY)) as Note[] | undefined) ?? [],
+      held: ((await $.store.get(HELD_KEY)) as string[] | undefined) ?? [],
+      hidden,
+      minute: Math.floor(now / MINUTE_MS),
+    }
+    const json = JSON.stringify(next)
+    if (json !== lastDrawn) {
+      lastDrawn = json
+      await update($, snapshot, () => next)
+    }
+  } finally {
+    isBusy = false
+  }
+}
+
+// Parks a held call: a pane in this session waits (no hook budget runs while
+// it is open) and a timer closes it once any desk writes a verdict.
+async function awaitDecision($: Dollar, request: Decision): Promise<Decision> {
+  const key = DECISION_KEY + request.id
+  const pane = HOLD_PANE + request.id
+  await $.store.set(key, request as never)
+  const ticker = $.clock.every(1000, () => {
+    void ($.store.get(key) as Promise<Decision | undefined>).then(answer =>
+      answer?.verdict === undefined ? undefined : $.ui.close({ id: pane, value: answer as never }),
+    )
+  })
+  try {
+    const closed = await $.ui.open({ id: pane, title: 'Agent desk: decision needed', wait: true })
+    if (closed.isPlaced === false) {
+      return { ...request, verdict: 'deny', reason: 'this session is on hold and no pane could ask the user' }
+    }
+    const answer = closed.value as Decision | undefined
+
+    return answer?.verdict === undefined
+      ? { ...request, verdict: 'deny', reason: 'the decision pane was closed without an answer' }
+      : answer
+  } catch (error) {
+    // A hold fails closed: the user asked for this session to wait.
+    return {
+      ...request,
+      verdict: 'deny',
+      reason: `on hold, and the desk could not ask the user (${String(error).slice(0, 120)})`,
+    }
+  } finally {
+    ticker.cancel()
+    await $.store.delete(key)
+  }
+}
+
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    home = (await $.env.get('HOME')) ?? ''
+    // ponytail: the VS Code extension's transcripts do not say which editor ran them; Cursor wins when it is installed.
+    editor = (await $.fs.exists(`${home}/.cursor/extensions`)) ? 'Cursor' : 'VS Code'
+    lastBeat = await $.clock.now()
+    await beat($, lastBeat)
+    await $.command.register({
+      name: 'agent-desk',
+      description: 'Open the agent desk: your sessions from the last 7 days, where each was left, notes and holds',
+    })
+    $.clock.every(POLL_MS, () => void refresh($))
+    // With no surface attached yet (the VS Code and Cursor extension attach after the session starts),
+    // opening logged a no-surface line in the transcript; session.attach opens it instead.
+    if ((await $.session.surfaces()).length > 0) void $.ui.open({ id: DESK, title: 'Agent desk' })
+
+    return next(e)
+  })
+
+  on('session.attach', async ($, e, next) => {
+    void $.ui.open({ id: DESK, title: 'Agent desk' })
+
+    return next(e)
+  })
+
+  on('session.end', async ($, e, next) => {
+    // Shows the card as closed at once instead of after the heartbeat lapses.
+    await beat($, 0)
+
+    return next(e)
+  })
+
+  on('command.run', { command: 'agent-desk' }, async $ => {
+    await $.ui.open({ id: DESK, title: 'Agent desk' })
+    await refresh($)
+
+    return { text: 'Agent desk opened.' }
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const sid = await $.session.id()
+    const event: DeskEvent = {
+      id: e.tool_use_id,
+      tool: String(e.tool),
+      summary: summarise(e),
+      at: await $.clock.now(),
+      status: 'running',
+      agentId: e.agentId,
+    }
+    const held = ((await $.store.get(HELD_KEY)) as string[] | undefined) ?? []
+    const isHeld = GATED.has(event.tool) && held.includes(sid)
+    await recordEvent($, sid, isHeld ? { ...event, status: 'waiting' } : event)
+
+    if (isHeld) {
+      const decision = await awaitDecision($, {
+        id: event.id,
+        sid,
+        tool: event.tool,
+        summary: event.summary,
+        at: event.at,
+      })
+      const reason = decision.reason ?? ''
+      if (decision.verdict !== 'approve') {
+        await patchEvent($, sid, event.id, { status: 'denied', reason })
+
+        return {
+          deny: reason === '' ? 'Denied from the agent desk.' : `Denied from the agent desk: ${reason}`,
+        }
+      }
+      await patchEvent($, sid, event.id, { status: 'running', reason })
+    }
+
+    const ran = await next(e)
+    const status: DeskStatus = ran.deny !== undefined ? 'denied' : ran.isError === true ? 'error' : 'done'
+    await patchEvent($, sid, event.id, { status })
+
+    return ran
+  })
+    // ponytail: fails open, so a broken desk never blocks an agent; a held call whose wait throws runs.
+    .catch(($, e, next) => next(e))
+
+  on('ui.focus', { requestId: DESK }, async ($, e, next) => {
+    const result = await next(e)
+    if (result.deny === undefined) focusedKey = e.element?.replace(/~\d+$/, '')
+    return result
+  })
+  // Decision (product): a click on a card's background still pulls the pane back to the top as you
+  // scroll. The pane's own body takes focus there, out of the desk's reach. The author chose to leave it.
+  on('ui.scroll', { requestId: DESK }, ($, e, next) => {
+    if (focusedKey !== undefined) {
+      focusDrops.set(focusedKey, (focusDrops.get(focusedKey) ?? 0) + 1)
+      focusedKey = undefined
+    }
+    return next(e)
+  })
+
+  on('ui.render', { component: 'Pane' }, async ($, e, next) => {
+    const isDesk = e.requestId === DESK
+    const isHold = e.requestId.startsWith(HOLD_PANE)
+    if (isDesk === false && isHold === false) return next(e)
+
+    const elements = $.ui.resolve(e)
+    const { Box, Text, Button, Input } = elements
+    // The terminal draws no SVG: its icon buttons show their label.
+    const Svg = 'Svg' in elements ? elements.Svg : undefined
+    const snap = await read($, snapshot)
+    const v = await read($, view)
+    const now = await $.clock.now()
+
+    const setDraft = (key: string, value: string) =>
+      update($, view, cur => ({ ...cur, drafts: { ...cur.drafts, [key]: value } }))
+    const toggle = (key: string) =>
+      update($, view, cur => ({ ...cur, open: { ...cur.open, [key]: cur.open[key] !== true } }))
+    const close = (key: string) =>
+      update($, view, cur => ({ ...cur, open: { ...cur.open, [key]: false } }))
+    const draftOf = async (key: string) => ((await read($, view)).drafts[key] ?? '').trim()
+
+    const decide = async (d: Decision, verdict: 'approve' | 'deny') => {
+      const reason = await draftOf('reason:' + d.id)
+      await change<Decision>($, DECISION_KEY + d.id, cur => (cur === undefined ? undefined : { ...cur, verdict, reason }))
+      await setDraft('reason:' + d.id, '')
+      await refresh($)
+    }
+
+    const toggleHold = async (sid: string) => {
+      await change<string[]>($, HELD_KEY, list =>
+        (list ?? []).includes(sid) ? (list ?? []).filter(one => one !== sid) : [...(list ?? []), sid],
+      )
+      await refresh($)
+    }
+
+    const setHidden = async (sid: string, isHidden: boolean) => {
+      const at = await $.clock.now()
+      await change<Record<string, number>>($, HIDDEN_KEY, cur => {
+        const rest = { ...(cur ?? {}) }
+        delete rest[sid]
+        // Entries older than the week can never match a card again.
+        for (const [id, when] of Object.entries(rest)) if (when < at - KEEP_MS) delete rest[id]
+
+        return isHidden ? { ...rest, [sid]: at } : rest
+      })
+      await refresh($)
+    }
+
+    const addNote = async (c: Card) => {
+      const key = 'note:' + c.sid
+      const text = await draftOf(key)
+      if (text === '') return
+      const note: Note = { id: crypto.randomUUID(), sid: c.sid, at: await $.clock.now(), text, isSent: false }
+      await change<Note[]>($, NOTES_KEY, list => [...(list ?? []), note].slice(-NOTES_KEPT))
+      await setDraft(key, '')
+      await close(key)
+      await refresh($)
+    }
+
+    const doneNote = async (id: string) => {
+      await change<Note[]>($, NOTES_KEY, list => (list ?? []).filter(n => n.id !== id))
+      await refresh($)
+    }
+
+    const sendMessage = async (c: Card) => {
+      const key = 'msg:' + c.sid
+      const text = await draftOf(key)
+      if (text === '') return
+      const sent = await $.session.send({
+        to: { sessionId: c.sid },
+        text: `Message from the user, sent from their agent desk: ${text}`,
+      })
+      if (sent.isDelivered === false) {
+        $.ui.toast(`Not delivered to “${c.title}”: ${sent.reason}`)
+
+        return
+      }
+      const note: Note = { id: crypto.randomUUID(), sid: c.sid, at: await $.clock.now(), text, isSent: true }
+      await change<Note[]>($, NOTES_KEY, list => [...(list ?? []), note].slice(-NOTES_KEPT))
+      await setDraft(key, '')
+      await close(key)
+      $.ui.toast(`Sent to “${c.title}”`)
+      await refresh($)
+    }
+
+    const openInApp = async (c: Card) => {
+      // ponytail: macOS `open`; other platforms get the resume command instead.
+      const run = await $.process.run(['open', `claude://claude.ai/epitaxy/${c.desktopId}`])
+      if (run.exitCode !== 0) $.ui.toast('Could not open it in the desktop app')
+    }
+
+    const resumeCommand = (c: Card) => `cd '${c.cwd.replace(/'/g, `'\\''`)}' && claude --resume ${c.sid}`
+
+    // Opens a closed terminal session in a new Terminal window. Terminal runs a `.command` file it is
+    // handed, so this needs no permission to control Terminal, as a script telling it to would.
+    // ponytail: macOS Terminal.app only; where that fails it copies the command instead.
+    const resumeInTerminal = async (c: Card, surface: Parameters<typeof $.ui.copy>[0]['surface']) => {
+      try {
+        const file = `${(await $.process.hookEnv()).CLAUDE_PLUGIN_DATA}/resume-${c.sid}.command`
+        await $.fs.write(file, `#!/bin/sh\n${resumeCommand(c)}\n`)
+        const chmod = await $.process.run(['chmod', '+x', file])
+        const run = chmod.exitCode === 0 ? await $.process.run(['open', '-a', 'Terminal', file]) : chmod
+        if (run.exitCode === 0) {
+          $.ui.toast(`Resuming “${c.title}” in Terminal`)
+
+          return
+        }
+      } catch {
+        // Falls through to copying the command.
+      }
+      await copyResume(c, surface)
+    }
+
+    const copyResume = async (c: Card, surface: Parameters<typeof $.ui.copy>[0]['surface']) => {
+      const text = resumeCommand(c)
+      const copied = await $.ui.copy({ text, surface })
+      if (copied.isCopied === false) {
+        const run = await $.process.run(['pbcopy'], { stdin: text })
+        if (run.exitCode !== 0) {
+          $.ui.toast(text)
+
+          return
+        }
+      }
+      $.ui.toast('Resume command copied. Paste it in a terminal.')
+    }
+
+    const titleOf = (sid: string) => snap.cards.find(c => c.sid === sid)?.title ?? sid.slice(0, 8)
+
+    // Translucent tints read on light and dark themes alike; the terminal blends no alpha, so it gets none.
+    const isTerminal = e.surface === 'terminal'
+    // A Button may hold only strings and Text: VS Code and Cursor refuse a Box in one, and the desk did
+    // not draw there. The desktop app draws a Box in one as a chromeless card, so its pills keep theirs.
+    const isBoxButton = e.surface === 'desktop'
+    // VS Code and Cursor draw every Button as a native blue one unless it is `secondary`: only the main
+    // action of a row, or an open toggle, stays blue there.
+    const isNativeButton = isBoxButton === false && isTerminal === false
+    const isEditor = e.surface === 'vscode'
+    // Some terminals, the desktop app's Terminal panel among them, draw 📌 and ⏸ one column wide where
+    // Claude Code counts two: the rest of the line shifted and left a stray letter. The terminal goes without.
+    const pin = isTerminal ? '' : '📌 '
+    // VS Code spaces in whole lines and draws `xs` and `sm` as none down, which packed the desk tight
+    // there: a step that small takes a line in the editor.
+    const down = (step: Space): Space => (isEditor && (step === 'xs' || step === 'sm') ? 1 : step)
+    const tint = (tone: Tone) => (isTerminal ? undefined : TINT[tone])
+
+    // A Button holding a Box is a card: the desktop draws it with no chrome, so the Box is the whole look
+    // (a text link, or a filled button); VS Code draws the label alone as its native button.
+    type Action = {
+      key: string
+      label: string
+      onPress: (press: { surface: Parameters<typeof $.ui.copy>[0]['surface'] }) => unknown
+      // filled: the one main action of its row. quiet: dim until hovered (Hide, Cancel, Deny).
+      kind?: 'filled' | 'quiet'
+      // A toggle whose box is open draws its label in its colour.
+      isOn?: boolean
+      color?: string
+      // An icon button draws this SVG in place of its label (the terminal shows the label).
+      svg?: string
+      // A quiet button on a tinted surface hovers in that surface's colour, not grey.
+      hoverFill?: string
+    }
+    // A Box has no corner radius, so a rounded border, clear on a pill and the fill's own colour on a
+    // filled button, rounds it; the terminal draws a border as box lines, so none there. Hover nudges
+    // the pill's tint a step darker. A quiet action (Hide, Cancel, Deny) has no tint until hovered.
+    // What each action does is told in the help panel, not in tooltips: a hover reveal shows at once,
+    // with no delay, and flickered as the pointer crossed a row.
+    const pill = (a: Action) => {
+      const scope = 'btn:' + a.key
+      const isFilled = a.kind === 'filled'
+      if (isTerminal) {
+        // Not `plain`: the terminal then draws each in brackets, where plain labels ran together as words.
+        return (
+          <Button key={focusKey(a.key)} label={a.label} variant={isFilled ? 'primary' : undefined} onPress={a.onPress}>
+            <Text color={a.isOn === true ? a.color : undefined} dimColor={a.kind === 'quiet'}>
+              {a.label}
+            </Text>
+          </Button>
+        )
+      }
+      if (isNativeButton) {
+        return (
+          <Button
+            key={focusKey(a.key)}
+            label={a.label}
+            variant={isFilled || a.isOn === true ? 'primary' : 'secondary'}
+            // VS Code draws a secondary button pale blue, and a dim one grey.
+            dimColor={isFilled === false && a.isOn !== true}
+            onPress={a.onPress}
+          />
+        )
+      }
+      const fill = isFilled ? (a.color ?? 'text') : isTerminal ? undefined : a.isOn === true ? TINT.buttonHover : a.kind === 'quiet' ? undefined : TINT.button
+
+      return (
+        <Button key={focusKey(a.key)} plain label={a.label} variant={isFilled ? 'primary' : undefined} onPress={a.onPress}>
+          <Box
+            borderStyle={isTerminal ? undefined : 'round'}
+            borderColor={isFilled ? fill : '#00000000'}
+            paddingX={1}
+            backgroundColor={fill}
+            // A hover style may not hold undefined, so a filled button and the terminal only join the group.
+            hover={isFilled || isTerminal ? { scope } : { scope, backgroundColor: a.hoverFill ?? (a.kind === 'quiet' ? TINT.button : TINT.buttonHover) }}
+          >
+            {a.svg !== undefined && Svg !== undefined ? (
+              // 22 by 18 px with one cell of padding a side: as wide as the pill is tall, so it is square.
+              <Svg source={a.svg} alt={a.label} width={22} height={18} />
+            ) : (
+              <Text
+                size="footnote"
+                weight={isFilled || a.isOn === true ? 'semibold' : 'medium'}
+                color={isFilled ? 'inverseText' : a.isOn === true ? a.color : undefined}
+                dimColor={a.kind === 'quiet'}
+                hover={{ scope, dimColor: false }}
+              >
+                {a.label}
+              </Text>
+            )}
+          </Box>
+        </Button>
+      )
+    }
+    const actionRow = (key: string, list: Action[], trailing: Action[] = []) => (
+      <Box key={key} flexDirection="row" flexWrap="wrap" alignItems="center" columnGap="sm" rowGap={down('sm')}>
+        {list.map(pill)}
+        {trailing.length > 0 && <Box flexGrow={1} />}
+        {trailing.map(pill)}
+      </Box>
+    )
+
+    // Opening one composer on a card closes the other, so a card never shows two text boxes.
+    const toggleComposer = (sid: string, kind: 'note' | 'msg') =>
+      update($, view, cur => {
+        const key = kind + ':' + sid
+        const isOpening = cur.open[key] !== true
+
+        return { ...cur, open: { ...cur.open, ['note:' + sid]: false, ['msg:' + sid]: false, [key]: isOpening } }
+      })
+    const cancelComposer = async (key: string) => {
+      await setDraft(key, '')
+      await close(key)
+    }
+
+    const decisionCard = (d: Decision) => (
+      <Box
+        key={'d-' + d.id}
+        flexDirection="column"
+        gap={down('sm')}
+        borderStyle="round"
+        borderColor="permission"
+        backgroundColor={tint('permission')}
+        paddingX="md"
+        paddingY={down('sm')}
+      >
+        <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
+          <Text weight="semibold" wrap="truncate-end">
+            {titleOf(d.sid)}
+          </Text>
+          <Text size="footnote" weight="semibold" color="permission">
+            ● needs your OK
+          </Text>
+        </Box>
+        <Text maxLines={4}>
+          <Text weight="semibold">{d.tool}: </Text>
+          <Text mono>{d.summary === '' ? '(no detail)' : d.summary}</Text>
+        </Text>
+        <Input
+          key={focusKey('reason:' + d.id)}
+          placeholder="Reason (optional; the agent reads it if you deny)"
+          value={v.drafts['reason:' + d.id] ?? ''}
+          onInput={value => void setDraft('reason:' + d.id, value)}
+          onSubmit={() => void decide(d, 'deny')}
+          submitLabel="deny"
+        />
+        {actionRow('d-act-' + d.id, [
+          {
+            key: 'approve:' + d.id,
+            label: '✓ Approve',
+            kind: 'filled',
+            color: 'success',
+            onPress: () => decide(d, 'approve'),
+          },
+          {
+            key: 'deny:' + d.id,
+            label: '✕ Deny',
+            onPress: () => decide(d, 'deny'),
+          },
+        ])}
+      </Box>
+    )
+
+    if (isHold) {
+      const id = e.requestId.slice(HOLD_PANE.length)
+      const d = snap.pending.find(one => one.id === id)
+
+      return (
+        <Box flexDirection="column" gap="md">
+          <Text dimColor>This session is on hold. Decide here or from any agent desk.</Text>
+          {d === undefined ? <Text dimColor>Loading…</Text> : decisionCard(d)}
+        </Box>
+      )
+    }
+
+    const waitingOf = (sid: string) => snap.pending.filter(d => d.sid === sid).length
+
+    const card = (c: Card) => {
+      const isSelf = c.sid === snap.self
+      const isHeld = snap.held.includes(c.sid)
+      const isHidden = (snap.hidden[c.sid] ?? 0) >= c.lastAt
+      const waiting = waitingOf(c.sid)
+      const notes = snap.notes.filter(n => n.sid === c.sid && n.isSent === false)
+      const lastSent = snap.notes.filter(n => n.sid === c.sid && n.isSent).at(-1)
+      const canMessage = isSelf === false && (c.isLive || now - c.lastAt < 30 * MINUTE_MS)
+      const logKey = 'log:' + c.sid
+      const noteKey = 'note:' + c.sid
+      const msgKey = 'msg:' + c.sid
+      const isLogOpen = v.open[logKey] === true
+      const isNoteOpen = v.open[noteKey] === true
+      const isMsgOpen = canMessage && v.open[msgKey] === true
+      const state: { text: string; color?: string } =
+        waiting > 0
+          ? { text: '● waiting on you', color: 'permission' }
+          : c.isWorking
+            ? { text: '● working', color: 'claude' }
+            : c.isLive
+              ? { text: `● open · idle ${ago(now - c.lastAt).replace(' ago', '')}`, color: 'success' }
+              : { text: `○ last active ${ago(now - c.lastAt)}` }
+      const where = [c.project, c.app].filter(one => one !== '').join(' · ')
+
+      const list: Action[] = []
+      if (c.events.length > 0) {
+        list.push({
+          key: 'log-btn:' + c.sid,
+          label: `Activity (${c.events.length})`,
+          isOn: isLogOpen,
+          onPress: () => toggle(logKey),
+        })
+      }
+      list.push({
+        key: 'note-btn:' + c.sid,
+        label: `${pin}Add a note`,
+        isOn: isNoteOpen,
+        color: 'warning',
+        onPress: () => toggleComposer(c.sid, 'note'),
+      })
+      if (canMessage) {
+        list.push({
+          key: 'msg-btn:' + c.sid,
+          label: '↗ Message the agent',
+          isOn: isMsgOpen,
+          color: 'planMode',
+          onPress: () => toggleComposer(c.sid, 'msg'),
+        })
+      }
+      if (isSelf === false && c.desktopId !== undefined) {
+        list.push({
+          key: 'open:' + c.sid,
+          label: 'Open in app',
+          onPress: () => openInApp(c),
+        })
+      }
+      if (isSelf === false && c.desktopId === undefined && c.cwd !== '') {
+        // A closed terminal session reopens in one press; an open one only offers its command.
+        list.push(
+          c.isLive === false && c.isWorking === false
+            ? { key: 'resume:' + c.sid, label: 'Resume in Terminal', onPress: press => resumeInTerminal(c, press.surface) }
+            : { key: 'copy:' + c.sid, label: 'Copy resume command', onPress: press => copyResume(c, press.surface) },
+        )
+      }
+      if (isSelf === false && c.hasDesk && c.isLive) {
+        list.push({
+          key: 'hold:' + c.sid,
+          label: isHeld ? 'Release hold' : 'Hold',
+          isOn: isHeld,
+          color: 'permission',
+          onPress: () => toggleHold(c.sid),
+        })
+      }
+      const trailing: Action[] =
+        isSelf === false
+          ? [
+              {
+                key: 'hide:' + c.sid,
+                label: isHidden ? 'Unhide' : 'Hide',
+                kind: 'quiet',
+                onPress: () => setHidden(c.sid, isHidden === false),
+              },
+            ]
+          : []
+
+      const composer = (kind: 'note' | 'msg') => {
+        const isNote = kind === 'note'
+        const key = isNote ? noteKey : msgKey
+        const color = isNote ? 'warning' : 'planMode'
+        const draft = v.drafts[key] ?? ''
+        const submit: Action = {
+          key: 'submit-' + key,
+          label: isNote ? 'Save note' : 'Send',
+          kind: 'filled',
+          onPress: () => (isNote ? addNote(c) : sendMessage(c)),
+        }
+        const cancel: Action = {
+          key: 'cancel-' + key,
+          label: 'Cancel',
+          kind: 'quiet',
+          onPress: () => cancelComposer(key),
+        }
+
+        return (
+          <Box
+            key={'box-' + key}
+            flexDirection="column"
+            gap={down('sm')}
+            borderStyle="round"
+            borderDimColor
+            paddingX="md"
+            paddingY={down('sm')}
+          >
+            <Box flexDirection="column">
+              <Text weight="semibold" color={color} wrap="truncate-end">
+                {isNote ? `${pin}New note for yourself` : `↗ Message to “${c.title}”`}
+              </Text>
+              <Text size="footnote" dimColor>
+                {isNote
+                  ? 'Stays pinned to this card until you mark it done. The agent never sees it.'
+                  : 'Arrives in that session’s chat as a message from you. The agent reads it at its next step, even mid-task.'}
+              </Text>
+            </Box>
+            <Input
+              key={focusKey(key)}
+              {...(focusDrops.has(key) ? {} : { autoFocus: true as const })}
+              rows={3}
+              placeholder={isNote ? 'e.g. waiting on review before merging' : 'e.g. stop after this file and wait for me'}
+              value={draft}
+              onInput={value => void setDraft(key, value)}
+              onSubmit={() => void (isNote ? addNote(c) : sendMessage(c))}
+              submitLabel={isNote ? 'save' : 'send'}
+            />
+            {/* VS Code draws the field's own submit button beside it, so a second one would repeat it. */}
+            {actionRow('row-' + key, [], isNativeButton ? [cancel] : [cancel, submit])}
+          </Box>
+        )
+      }
+
+      return (
+        <Box
+          key={'c-' + c.sid}
+          flexDirection="column"
+          gap={down('sm')}
+          borderStyle={isTerminal || waiting > 0 ? 'round' : undefined}
+          borderColor={waiting > 0 ? 'permission' : undefined}
+          borderDimColor={waiting === 0}
+          backgroundColor={tint('card')}
+          paddingX="md"
+          paddingY={down('sm')}
+          hover={isTerminal ? undefined : { backgroundColor: TINT.cardHover }}
+        >
+          <Box flexDirection="column">
+            <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
+              <Text weight="semibold" wrap="truncate-end">
+                {c.title}
+              </Text>
+              <Text
+                size="footnote"
+                weight="semibold"
+                color={state.color}
+                dimColor={state.color === undefined}
+              >
+                {state.text}
+              </Text>
+            </Box>
+            <Text size="footnote" dimColor wrap="truncate-end">
+              {where}
+              {where === '' ? '' : ' · '}
+              <Text mono>{c.sid.slice(0, 8)}</Text>
+              {isSelf ? <Text color="claude"> · this session</Text> : ''}
+            </Text>
+          </Box>
+          {isHeld && (
+            <Text size="footnote" weight="semibold" color="permission">
+              {isTerminal ? '' : '⏸ '}On hold: its shell commands and file edits wait for your OK here.
+            </Text>
+          )}
+          {c.isWorking && c.lastAsk !== '' ? (
+            <Text maxLines={3}>
+              <Text weight="semibold" color="claude">
+                Working on{' '}
+              </Text>
+              “{c.lastAsk}”
+            </Text>
+          ) : (
+            <Box flexDirection="column" gap="xs">
+              {c.brief !== '' && <Text maxLines={3}>{c.brief}</Text>}
+              {c.lastAsk !== '' && (
+                <Text size="footnote" dimColor wrap="truncate-end">
+                  You last asked: “{c.lastAsk}”
+                </Text>
+              )}
+            </Box>
+          )}
+          {c.needsAction !== '' && (
+            <Text color="permission">
+              <Text weight="semibold">Needs you: </Text>
+              {c.needsAction}
+            </Text>
+          )}
+          {notes.map(n => {
+            const done: Action = {
+              key: 'done:' + n.id,
+              label: '✓ Done',
+              kind: 'quiet',
+              hoverFill: TINT.warningHover,
+              onPress: () => doneNote(n.id),
+            }
+
+            return (
+              <Box key={'n-' + n.id} flexDirection="column" backgroundColor={tint('warning')} paddingX="sm" paddingY="xs">
+                <Box flexDirection="row" alignItems="center" gap="sm">
+                  <Box flexGrow={1} flexShrink={1}>
+                    <Text maxLines={3}>
+                      {pin}{n.text}{' '}
+                      <Text size="footnote" dimColor>
+                        · {ago(now - n.at)}
+                      </Text>
+                    </Text>
+                  </Box>
+                  {pill(done)}
+                </Box>
+              </Box>
+            )
+          })}
+          {lastSent !== undefined && (
+            <Text size="footnote" wrap="truncate-end">
+              <Text weight="semibold" color="planMode">
+                ↗ You messaged it {ago(now - lastSent.at)}:
+              </Text>{' '}
+              “{lastSent.text}”
+            </Text>
+          )}
+          {actionRow('act-' + c.sid, list, trailing)}
+          {isNoteOpen && composer('note')}
+          {isMsgOpen && composer('msg')}
+          {isLogOpen && (
+            <Box
+              key={'log-' + c.sid}
+              flexDirection="column"
+              backgroundColor={tint('neutral')}
+              paddingX="sm"
+              paddingY="xs"
+            >
+              <Text size="footnote" weight="semibold" dimColor>
+                RECENT ACTIVITY · newest first
+              </Text>
+              {c.events
+                .slice(-EVENTS_SHOWN)
+                .reverse()
+                .map(ev => (
+                  <Text key={'ev-' + ev.id} size="footnote" wrap="truncate-end">
+                    <Text color={COLOUR[ev.status]}>{MARK[ev.status]}</Text> <Text dimColor>{ago(now - ev.at)}</Text>{' '}
+                    <Text weight="semibold">{ev.tool}</Text>
+                    {ev.agentId === undefined ? '' : ' (subagent)'} {ev.summary}
+                    {ev.reason ? <Text color="error"> — {ev.reason}</Text> : ''}
+                  </Text>
+                ))}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    // Search and the time filter narrow the sessions only: a decision waiting on you always shows.
+    const isHiddenCard = (c: Card) => (snap.hidden[c.sid] ?? 0) >= c.lastAt
+    const range = RANGES.find(r => r.key === v.range) ?? WEEK
+    const query = (v.drafts.search ?? '').trim().toLowerCase()
+    const startOfToday = new Date(now).setHours(0, 0, 0, 0)
+    const isInRange = (c: Card, key: Range) =>
+      key === 'now'
+        ? c.isLive || c.isWorking || waitingOf(c.sid) > 0
+        : key === 'today'
+          ? c.lastAt >= startOfToday
+          : key === '3d'
+            ? now - c.lastAt < 3 * DAY_MS
+            : true
+    const searched = snap.cards.filter(
+      c => query === '' || [c.title, c.project, c.app, c.lastAsk, c.brief].some(field => field.toLowerCase().includes(query)),
+    )
+    const inRange = searched.filter(c => isInRange(c, range.key))
+    const shown = inRange.filter(c => isHiddenCard(c) === false)
+    const hiddenCards = inRange.filter(isHiddenCard)
+    const current = shown.filter(c => c.isWorking || waitingOf(c.sid) > 0)
+    const earlier = shown.filter(c => c.isWorking === false && waitingOf(c.sid) === 0)
+    // The numbers at the top count every session, whatever the filters.
+    const listed = snap.cards.filter(c => isHiddenCard(c) === false)
+    const workingCount = listed.filter(c => c.isWorking).length
+    // A popup floats over what follows it (see `stack`) on a zero-height line under its row, so
+    // opening it moves nothing. Opening one closes the other.
+    const togglePopup = (key: 'help' | 'filters') =>
+      update($, view, cur => ({ ...cur, open: { ...cur.open, help: false, filters: false, [key]: cur.open[key] !== true } }))
+    const popup = (key: string, place: { left?: number; right?: number; width?: number }, children: RenderChildren) =>
+      isNativeButton ? (
+        // VS Code draws a floating box without its fill, over the cards, so there it pushes them down.
+        <Box key={key} flexDirection="column" gap={down('xs')} borderStyle="round" borderDimColor paddingX={1} paddingY={down('xs')} marginTop={down('xs')}>
+          {children}
+        </Box>
+      ) : (
+      <Box key={key} height={0}>
+        <Box
+          position="absolute"
+          top={0.4}
+          {...place}
+          // inverseText is the colour behind the text, so the popup is opaque in light and dark.
+          backgroundColor="inverseText"
+          borderStyle="round"
+          borderDimColor
+        >
+          {/* The padding sits inside: on the outer box it widened it past the pane's right edge. */}
+          <Box flexDirection="column" gap="xs" paddingX={1} paddingY="xs">
+            {children}
+          </Box>
+        </Box>
+      </Box>
+      )
+    const setRange = (key: Range) =>
+      update($, view, cur => ({ ...cur, range: key, open: { ...cur.open, filters: false } }))
+    const clearFilters = () =>
+      update($, view, cur => ({ ...cur, range: WEEK.key, drafts: { ...cur.drafts, search: '' } }))
+    const countIn = (key: Range) => searched.filter(c => isInRange(c, key) && isHiddenCard(c) === false).length
+    const rangeRow = (r: RangeOption) => {
+      const scope = 'btn:range-' + r.key
+      const isChosen = r.key === range.key
+      if (isBoxButton === false) {
+        return (
+          <Button
+            key={focusKey('range-' + r.key)}
+            {...(isTerminal ? { plain: true as const } : { variant: isChosen ? ('primary' as const) : ('secondary' as const), dimColor: isChosen === false })}
+            label={r.label}
+            onPress={() => setRange(r.key)}
+          >
+            {r.label} <Text dimColor>{isChosen ? '✓ ' : ''}{String(countIn(r.key))}</Text>
+          </Button>
+        )
+      }
+
+      return (
+        <Button key={focusKey('range-' + r.key)} plain label={r.label} onPress={() => setRange(r.key)}>
+          <Box
+            flexDirection="row"
+            gap="md"
+            borderStyle={isTerminal ? undefined : 'round'}
+            borderColor="#00000000"
+            paddingX={1}
+            backgroundColor={isChosen && isTerminal === false ? TINT.button : undefined}
+            hover={isTerminal ? { scope } : { scope, backgroundColor: TINT.buttonHover }}
+          >
+            <Box flexGrow={1}>
+              <Text weight={isChosen ? 'semibold' : 'medium'}>{r.label}</Text>
+            </Box>
+            <Text dimColor={isChosen === false} weight={isChosen ? 'semibold' : undefined}>
+              {isChosen ? '✓ ' : ''}
+              {String(countIn(r.key))}
+            </Text>
+          </Box>
+        </Button>
+      )
+    }
+    const filterToggle: Action = {
+      key: 'filter-btn',
+      label: 'Filter',
+      isOn: v.open.filters === true,
+      // A filled funnel: a filter other than the last week is on.
+      svg: icon(`<path d='M5 4h12l-4.6 5.4v4.1l-2.8 1.4V9.4Z' fill='${range.key === WEEK.key ? 'none' : ICON_GREY}' stroke='${ICON_GREY}' stroke-width='1.5' stroke-linejoin='round'/>`),
+      onPress: () => togglePopup('filters'),
+    }
+    const searchRow = (
+      <Box key="search-row" flexDirection="column">
+        <Box flexDirection="row" alignItems="center" gap="sm">
+          <Box flexGrow={1} flexShrink={1}>
+            <Input
+              key={focusKey('search')}
+              placeholder="Search by title, project or what you asked"
+              value={v.drafts.search ?? ''}
+              onInput={value => void setDraft('search', value)}
+              onSubmit={value => void setDraft('search', value)}
+            />
+          </Box>
+          {pill(filterToggle)}
+        </Box>
+        {v.open.filters === true &&
+          popup('filters', { right: 0, width: 30 }, [
+            <Text key="filters-title" size="footnote" weight="semibold" dimColor>
+              SHOW SESSIONS
+            </Text>,
+            ...RANGES.map(rangeRow),
+          ])}
+      </Box>
+    )
+
+    const stat = (n: number, label: string, color?: string) => (
+      <Text>
+        <Text size="heading" weight="bold" color={n > 0 ? color : undefined} dimColor={n === 0}>
+          {String(n)}
+        </Text>{' '}
+        <Text dimColor>{label}</Text>
+      </Text>
+    )
+    const heading = (label: string, count: number, color?: string) => (
+      <Text size="footnote" weight="semibold" color={color} dimColor={color === undefined}>
+        {label} <Text dimColor>· {count}</Text>
+      </Text>
+    )
+    const helpToggle: Action = {
+      key: 'help-btn',
+      label: 'Help',
+      isOn: v.open.help === true,
+      svg: icon(`<circle cx='11' cy='9' r='6.6' fill='none' stroke='${ICON_GREY}' stroke-width='1.4'/><path d='M8.9 7.4a2.1 2.1 0 1 1 3 1.9c-.6.3-.9.7-.9 1.3v.3' fill='none' stroke='${ICON_GREY}' stroke-width='1.4' stroke-linecap='round'/><circle cx='11' cy='12.6' r='.85' fill='${ICON_GREY}'/>`),
+      onPress: () => togglePopup('help'),
+    }
+    // One line of the help panel: the thing in its own colour, then what it means.
+    const helpLine = (label: string, text: string, color?: string) => (
+      <Text key={'h-' + label}>
+        <Text weight="semibold" color={color}>
+          {label}
+        </Text>{' '}
+        — {text}
+      </Text>
+    )
+    const helpPanel = popup(
+      'help',
+      { left: 0, right: 0 },
+      <Box flexDirection="column" gap="lg">
+        <Box flexDirection="column" gap={down('sm')}>
+          <Text size="footnote" weight="semibold" dimColor>
+            WHAT THE STATUS MEANS
+          </Text>
+          {helpLine('● waiting on you', 'a call it is holding needs your Approve or Deny.', 'permission')}
+          {helpLine('● working', 'the agent is mid-turn.', 'claude')}
+          {helpLine('● open · idle', 'the session is open and quiet.', 'success')}
+          {helpLine('○ last active', 'the session is closed.')}
+        </Box>
+        <Box flexDirection="column" gap={down('sm')}>
+          <Text size="footnote" weight="semibold" dimColor>
+            WHAT THE BUTTONS DO
+          </Text>
+          {helpLine('✓ Approve / ✕ Deny', 'let a held call run, or block it. The agent reads your reason if you deny.', 'success')}
+          {helpLine('Activity', 'the tool calls the session made most recently.')}
+          {helpLine(`${pin}Add a note`, 'a reminder pinned to the card. Only you see it.', 'warning')}
+          {helpLine('↗ Message the agent', 'it reads your message at its next step. Offered while a session is open or was active in the last 30 minutes.', 'planMode')}
+          {helpLine('Hold', 'its shell commands and file edits wait for your OK on this desk. Offered for open sessions that run the desk too.', 'permission')}
+          {helpLine('Open in app', 'switches to the session in the Claude desktop app.')}
+          {helpLine('Resume in Terminal', 'reopens a closed terminal session where it left off, in a new Terminal window.')}
+          {helpLine('Copy resume command', 'for a terminal session still open: copies the command that reopens it.')}
+          {helpLine('Hide', 'tucks a session away. It comes back by itself when it does something new.')}
+        </Box>
+        <Box flexDirection="row" alignItems="center" gap="md">
+          <Box flexGrow={1} flexShrink={1}>
+            <Text size="footnote" dimColor>
+              Search and the filter narrow the sessions; a decision waiting on you always shows. Enter saves a
+              note or sends a message; Shift+Enter starts a new line.
+            </Text>
+          </Box>
+          {pill({ key: 'help-close', label: 'Close', kind: 'quiet', onPress: () => togglePopup('help') })}
+        </Box>
+      </Box>,
+    )
+    const hiddenToggle: Action = {
+      key: 'hidden-btn',
+      label: v.open.hidden === true ? 'Collapse hidden sessions' : `Show ${hiddenCards.length} hidden`,
+      isOn: v.open.hidden === true,
+      onPress: () => toggle('hidden'),
+    }
+
+    // A floating Box paints over what comes before it in the tree, not after. So a stack lists its
+    // parts in reverse under column-reverse: they show top to bottom as written here, and a popup in a
+    // part paints over every part below it.
+    const stack = (key: string, gap: Space, parts: RenderChildren[]) => (
+      <Box key={key} flexDirection="column-reverse" gap={down(gap)}>
+        {parts.filter(part => part !== false && part !== undefined).reverse()}
+      </Box>
+    )
+
+    return stack('desk', 'lg', [
+      stack('top', 'xs', [
+        <Box key="intro" flexDirection="column">
+          <Box flexDirection="row" alignItems="center" gap="sm">
+            <Box flexGrow={1} flexShrink={1}>
+              <Text size="footnote" dimColor>
+                Your Claude Code sessions on this Mac from the last 7 days, newest first.
+              </Text>
+            </Box>
+            {pill(helpToggle)}
+          </Box>
+          {v.open.help === true && helpPanel}
+        </Box>,
+        <Box key="stats" flexDirection="row" flexWrap="wrap" gap="md">
+          {stat(workingCount, 'working', 'claude')}
+          {stat(snap.pending.length, 'waiting on you', 'permission')}
+          {stat(listed.length, 'this week')}
+        </Box>,
+      ]),
+      snap.pending.length > 0 && (
+        <Box key="waiting" flexDirection="column" gap="md">
+          {heading('WAITING ON YOU', snap.pending.length, 'permission')}
+          {snap.pending.map(decisionCard)}
+        </Box>
+      ),
+      snap.cards.length > 0 && searchRow,
+      snap.cards.length > 0 && shown.length === 0 && hiddenCards.length === 0 && (
+        <Box key="no-match" flexDirection="column" alignItems="flex-start" gap="sm">
+          <Text dimColor>
+            {query === '' ? `No sessions ${range.phrase}.` : `Nothing ${range.phrase} matches “${query}”.`}
+          </Text>
+          {pill({ key: 'clear-filters', label: 'Clear filters', kind: 'quiet', onPress: clearFilters })}
+        </Box>
+      ),
+      current.length > 0 && (
+        <Box key="now" flexDirection="column" gap="md">
+          {heading('NOW', current.length, 'claude')}
+          {current.map(card)}
+        </Box>
+      ),
+      earlier.length > 0 && (
+        <Box key="earlier" flexDirection="column" gap="md">
+          {heading(range.earlier, earlier.length)}
+          {earlier.map(card)}
+        </Box>
+      ),
+      snap.cards.length === 0 && (
+        <Text key="looking" dimColor>
+          Looking for sessions…
+        </Text>
+      ),
+      hiddenCards.length > 0 && (
+        <Box key="hidden-toggle" flexDirection="column" alignItems="flex-start">
+          {pill(hiddenToggle)}
+        </Box>
+      ),
+      v.open.hidden === true && (
+        <Box key="hidden" flexDirection="column" gap="md">
+          {hiddenCards.map(card)}
+        </Box>
+      ),
+    ])
+  })
+}

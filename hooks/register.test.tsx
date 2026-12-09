@@ -1,0 +1,161 @@
+import { expect, test } from 'claude-code/testing'
+
+const NOW = 1_800_000_000_000
+const PANE = {
+  plugin: 'agent-desk',
+  component: 'Pane',
+  requestId: 'agent-desk',
+  props: {
+    title: 'Agent desk',
+    isFocused: false,
+    bodyColumns: 60,
+    placement: 'dock',
+    scroll: { offset: 0, bodyRows: 40 },
+    view: {},
+  },
+} as const
+
+// The shared store as two other sessions left it: one open with a tool call,
+// a decision it waits on, and a note.
+const STORE: Record<string, unknown> = {
+  'session:self-sid': { sid: 'self-sid', label: 'my-app · self-s', updatedAt: NOW, seenAt: NOW, events: [] },
+  'session:other-sid': {
+    sid: 'other-sid',
+    label: 'my-app · other-',
+    updatedAt: NOW - 5 * 60_000,
+    seenAt: NOW - 10_000,
+    events: [{ id: 't1', tool: 'Bash', summary: 'make test', at: NOW - 5 * 60_000, status: 'done' }],
+  },
+  'decision:t2': { id: 't2', sid: 'other-sid', tool: 'Bash', summary: 'git push', at: NOW - 1000 },
+  notes: [{ id: 'n1', sid: 'other-sid', at: NOW - 60_000, text: 'check the PR first', isSent: false }],
+}
+
+const drawnText = (node: unknown): string => {
+  if (typeof node === 'string') return node
+  if (node === null || typeof node !== 'object') return ''
+  const children = (node as { children?: unknown }).children
+
+  return Array.isArray(children) ? children.map(drawnText).join('') : ''
+}
+
+const boxInButton = (node: unknown, isInButton = false): boolean => {
+  if (node === null || typeof node !== 'object') return false
+  const element = node as { type?: unknown; children?: unknown }
+  if (isInButton && element.type === 'Box') return true
+  const children = Array.isArray(element.children) ? element.children : []
+
+  return children.some(child => boxInButton(child, isInButton || element.type === 'Button'))
+}
+
+test('the desk draws sessions, a decision and a note; activity opens on demand', async ($, on) => {
+  on('session.id', () => ({ value: 'self-sid' }))
+  on('session.info', () => ({ value: { transcriptPath: '' } }))
+  on('session.cwd', () => ({ value: '/work/my-app' }))
+  on('clock.now', () => ({ value: NOW }))
+  on('env.get', () => ({ value: '/nowhere' }))
+  on('fs.exists', () => ({ value: false }))
+  on('store.keys', () => ({ value: Object.keys(STORE) }))
+  on('store.get', (_, e) => {
+    const ask = e as { key: string; isVersioned?: true }
+    const value = STORE[ask.key]
+
+    return ask.isVersioned === true ? { value, version: value === undefined ? 0 : 1 } : { value }
+  })
+  on('store.set', () => ({ value: { isSet: true, version: 2 } }))
+  on('store.delete', () => ({ value: { isDeleted: true, version: 0 } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('command.register', () => ({ value: { command: 'agent-desk' } }))
+  on('ui.focus', { plugin: '*' }, () => ({}))
+  on('ui.scroll', () => ({}))
+
+  await $.command.run({
+    command: 'agent-desk',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+
+  // Desktop last: the focus check at the end leaves the activity button under a new key.
+  for (const surface of ['terminal', 'vscode', 'mobile', 'desktop'] as const) {
+    const ui = await $.ui.mount({ ...PANE, surface })
+    expect((await ui.find({ type: 'Text', text: /WAITING ON YOU/ })) !== undefined).toBe(true)
+    expect((await ui.find({ type: 'Text', text: /git push/ }))?.text).toBe('Bash: git push')
+    expect((await ui.find({ type: 'Text', text: /check the PR first/ })) !== undefined).toBe(true)
+    // Help is a popup: the ? icon opens it, its Close button closes it, and opening the filter closes it.
+    expect(await ui.find({ type: 'Text', text: /Only you see it/ })).toBe(undefined)
+    await ui.press({ key: 'help-btn' })
+    expect((await ui.find({ type: 'Text', text: /Only you see it/ })) !== undefined).toBe(true)
+    await ui.press({ key: 'help-close' })
+    expect(await ui.find({ type: 'Text', text: /Only you see it/ })).toBe(undefined)
+    await ui.press({ key: 'help-btn' })
+    await ui.press({ key: 'filter-btn' })
+    expect(await ui.find({ type: 'Text', text: /Only you see it/ })).toBe(undefined)
+    expect((await ui.find({ type: 'Text', text: /SHOW SESSIONS/ })) !== undefined).toBe(true)
+    // Each popup's icon closes it too.
+    await ui.press({ key: 'filter-btn' })
+    expect(await ui.find({ type: 'Text', text: /SHOW SESSIONS/ })).toBe(undefined)
+    await ui.press({ key: 'help-btn' })
+    await ui.press({ key: 'help-btn' })
+    expect(await ui.find({ type: 'Text', text: /Only you see it/ })).toBe(undefined)
+    // Search narrows the sessions, not the decisions; Clear filters brings them back.
+    await ui.input({ key: 'search', text: 'zzz', kind: 'change' })
+    expect((await ui.find({ type: 'Text', text: /Nothing active in the last week matches/ })) !== undefined).toBe(true)
+    expect(await ui.find({ type: 'Text', text: /check the PR first/ })).toBe(undefined)
+    expect((await ui.find({ type: 'Text', text: /git push/ })) !== undefined).toBe(true)
+    await ui.press({ key: 'clear-filters' })
+    expect((await ui.find({ type: 'Text', text: /check the PR first/ })) !== undefined).toBe(true)
+    // The open session stays under Active now; choosing a filter closes the popup.
+    await ui.press({ key: 'filter-btn' })
+    await ui.press({ key: 'range-now' })
+    expect(await ui.find({ type: 'Text', text: /SHOW SESSIONS/ })).toBe(undefined)
+    expect((await ui.find({ type: 'Text', text: /check the PR first/ })) !== undefined).toBe(true)
+    await ui.press({ key: 'filter-btn' })
+    await ui.press({ key: 'range-week' })
+    // The log is collapsed until asked for.
+    expect(await ui.find({ type: 'Text', text: /make test/ })).toBe(undefined)
+    await ui.press({ key: 'log-btn:other-sid' })
+    expect((await ui.find({ type: 'Text', text: /make test/ })) !== undefined).toBe(true)
+    await ui.press({ key: 'log-btn:other-sid' })
+    // Opening the message box closes the note box; Cancel closes it again.
+    await ui.press({ key: 'note-btn:other-sid' })
+    expect((await ui.find({ type: 'Text', text: /New note for yourself/ })) !== undefined).toBe(true)
+    await ui.press({ key: 'msg-btn:other-sid' })
+    expect(await ui.find({ type: 'Text', text: /New note for yourself/ })).toBe(undefined)
+    expect((await ui.find({ type: 'Text', text: /Message to/ })) !== undefined).toBe(true)
+    await ui.press({ key: 'cancel-msg:other-sid' })
+    expect(await ui.find({ type: 'Text', text: /Message to/ })).toBe(undefined)
+    // In VS Code and Cursor only the main action is a blue (primary) native button.
+    if (surface === 'vscode') {
+      expect((await ui.find({ type: 'Button', key: 'hide:other-sid' }))?.props.variant).toBe('secondary')
+      expect((await ui.find({ type: 'Button', key: 'approve:t2' }))?.props.variant).toBe('primary')
+      expect((await ui.find({ type: 'Button', key: 'hide:other-sid' }))?.props.dimColor).toBe(true)
+      // VS Code draws a floating popup see-through over the cards, so there both sit in the flow.
+      await ui.press({ key: 'help-btn' })
+      await ui.press({ key: 'filter-btn' })
+      expect((await ui.findAll({ type: 'Box' })).some(b => b.props.position === 'absolute')).toBe(false)
+      await ui.press({ key: 'filter-btn' })
+    }
+    // VS Code and Cursor refuse a Box in a Button (the test surface does not), so only the desktop draws one.
+    await ui.press({ key: 'filter-btn' })
+    expect(boxInButton(await ui.drawn())).toBe(surface === 'desktop')
+    // Some terminals draw 📌 a column narrower than Claude Code counts it, which breaks the line.
+    expect(drawnText(await ui.drawn()).includes('📌')).toBe(surface !== 'terminal')
+    await ui.press({ key: 'filter-btn' })
+    if (surface !== 'desktop') {
+      await ui.unmount()
+      continue
+    }
+    // Scrolling drops focus from the button that holds it: it is drawn under a new key, so the desktop
+    // app has nothing to keep in view and pull the pane back to.
+    const person = { kind: 'person' } as const
+    await $.ui.focus({ component: 'Pane', requestId: 'agent-desk', plugin: 'agent-desk', element: 'log-btn:other-sid', origin: person })
+    await $.ui.scroll({ component: 'Pane', requestId: 'agent-desk', offset: 1, by: 1, bodyRows: 40, contentRows: 60, origin: person })
+    await ui.redraw()
+    const keys = (await ui.findAll({ type: 'Button' })).map(b => b.key)
+    expect(keys.includes('log-btn:other-sid')).toBe(false)
+    expect(keys.includes('note-btn:other-sid')).toBe(true)
+    await ui.press({ key: 'log-btn:other-sid~1' })
+    expect((await ui.find({ type: 'Text', text: /make test/ })) !== undefined).toBe(true)
+    await ui.unmount()
+  }
+})

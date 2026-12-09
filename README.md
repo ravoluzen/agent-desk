@@ -1,0 +1,32 @@
+# agent-desk
+
+A Claude Code mod: one pane listing your Claude Code sessions from the last 7 days on this Mac. For each session it shows its status and live tool calls, and lets you leave notes, send messages to the agent, and hold, approve or deny its decisions.
+
+## Install
+
+At the prompt of a terminal session:
+
+```
+/plugin install agent-desk --marketplace ravoluzen/agent-desk
+```
+
+Answer `y` to add the marketplace, then press Enter to pick the user scope.
+
+From a shell:
+
+```
+claude plugin install agent-desk --marketplace ravoluzen/agent-desk
+```
+
+In the Claude desktop app, where `/plugin` does not run: click + next to the prompt box, then Plugins, Add marketplace with `ravoluzen/agent-desk`, then Add plugin.
+
+## Open it
+
+Type `/agent-desk`. Where the app docks panes beside the chat (the desktop app, VS Code, the terminal's fullscreen layout), the desk opens itself.
+
+## Limits
+
+- macOS only. Resume in Terminal opens Terminal.app; elsewhere it copies the resume command.
+- Works in the Claude desktop app, VS Code / Cursor and the terminal. Mobile is untested.
+- Hold works only for sessions that also run the desk.
+- For an idle session with no status line, the desk asks Haiku for a one-line summary of where the work was left, from the end of its transcript. That runs on your Claude account.

@@ -1,0 +1,5 @@
+{
+  "name": "agent-desk",
+  "owner": { "name": "ravoluzen" },
+  "plugins": [{ "name": "agent-desk", "source": "./" }]
+}

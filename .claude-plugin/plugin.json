@@ -1,0 +1,7 @@
+{
+  "name": "agent-desk",
+  "version": "1.0.0",
+  "description": "One pane across your Claude Code sessions: live tool calls, notes to agents, and hold/approve/deny decisions.",
+  "author": { "name": "ravoluzen" },
+  "types": "./types/index.d.ts"
+}

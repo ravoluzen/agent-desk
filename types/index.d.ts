@@ -1,0 +1,103 @@
+export type DeskStatus =
+  | 'running'
+  | 'waiting'
+  | 'done'
+  | 'error'
+  | 'denied'
+
+export type DeskEvent = {
+  id: string
+  tool: string
+  summary: string
+  at: number
+  status: DeskStatus
+  agentId?: string
+  reason?: string
+}
+
+// What a session that loads the desk writes about itself to $.store.
+export type DeskSession = {
+  sid: string
+  label: string
+  updatedAt: number
+  // Heartbeat: the session is open while this is recent.
+  seenAt?: number
+  events: DeskEvent[]
+}
+
+export type Decision = {
+  id: string
+  sid: string
+  tool: string
+  summary: string
+  at: number
+  verdict?: 'approve' | 'deny'
+  reason?: string
+}
+
+export type Note = {
+  id: string
+  sid: string
+  at: number
+  text: string
+  step?: string
+  isSent: boolean
+}
+
+// A model-written "where it was left" line, shared by every desk through
+// $.store so only one desk pays for it. `key` is the transcript state it read.
+export type Brief = {
+  key: string
+  text: string
+  pendingAt?: number
+}
+
+// One session from the last 7 days, merged from its transcript, the desktop
+// app's own record of it (if any) and its desk record (if it loads the desk).
+export type Card = {
+  sid: string
+  title: string
+  project: string
+  cwd: string
+  app: string
+  lastAt: number
+  lastAsk: string
+  brief: string
+  needsAction: string
+  isLive: boolean
+  isWorking: boolean
+  hasDesk: boolean
+  desktopId?: string
+  events: DeskEvent[]
+}
+
+export type Snapshot = {
+  self: string
+  cards: Card[]
+  pending: Decision[]
+  notes: Note[]
+  held: string[]
+  hidden: Record<string, number>
+  // The minute it was built, so "3m ago" text redraws as time passes.
+  minute: number
+}
+
+// How far back the session list reaches: the sessions open now, today's, or the last 3 or 7 days.
+export type Range = 'now' | 'today' | '3d' | 'week'
+
+// Per-desk view state: text being typed (the search box is 'search'), which parts of a card are
+// open ('log:<sid>', 'note:<sid>', 'msg:<sid>'), and the time filter (absent: the last week).
+export type View = {
+  drafts: Record<string, string>
+  open: Record<string, boolean>
+  range?: Range
+}
+
+declare module 'claude-code' {
+  interface PluginState {
+    'agent-desk': {
+      snapshot: Shaped<Snapshot>
+      view: Shaped<View>
+    }
+  }
+}
