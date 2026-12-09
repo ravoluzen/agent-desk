@@ -129,6 +129,10 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     await ui.press({ key: 'msg-btn:other-sid' })
     expect(await ui.find({ type: 'Text', text: /New note for yourself/ })).toBe(undefined)
     expect((await ui.find({ type: 'Text', text: /Message to/ })) !== undefined).toBe(true)
+    // The desktop app draws a field's submit label as a button: there Send and ✕ Deny are the only ones.
+    const fields = (await ui.findAll({ type: 'Input' })).filter(f => /^(msg:other-sid|reason:t2)/.test(String(f.key)))
+    expect(fields.length).toBe(2)
+    for (const field of fields) expect(field.props.submitLabel === undefined).toBe(surface === 'desktop')
     await ui.press({ key: 'cancel-msg:other-sid' })
     expect(await ui.find({ type: 'Text', text: /Message to/ })).toBe(undefined)
     // In VS Code and Cursor only the main action is a blue (primary) native button.

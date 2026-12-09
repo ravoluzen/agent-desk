@@ -940,9 +940,9 @@ export const register: Register = on => {
       // A small icon with little padding, to sit inside a line of footnote text.
       isCompact?: boolean
     }
-    // A Box has no corner radius, so a rounded border, clear on a pill and the fill's own colour on a
-    // filled button, rounds it; the terminal draws a border as box lines, so none there. Hover nudges
-    // the pill's tint a step darker. A quiet action (Pin, Hide, Cancel) has no tint until hovered.
+    // A Box has no corner radius, so a border, clear on a pill and the fill's own colour on a filled
+    // button, rounds it: 'single' gives 8px corners, 'round' 12px. Hover nudges the pill's tint a step
+    // darker. A quiet action (Pin, Hide, Cancel) has no tint until hovered.
     // What each action does is told in the help panel, not in tooltips: a hover reveal shows at once,
     // with no delay, and flickered as the pointer crossed a row.
     const pill = (a: Action) => {
@@ -979,10 +979,12 @@ export const register: Register = on => {
             // 6px on a button like a quiet one, or 12px on one holding a bordered or filled Box. So a quiet
             // one has no border or fill of its own, only that 6px hover, and a little height so a short
             // label or the copy icon reads as a rectangle, not a pill.
-            borderStyle={isTerminal || a.kind === 'quiet' ? undefined : 'round'}
+            borderStyle={isTerminal || a.kind === 'quiet' ? undefined : 'single'}
             borderColor={isFilled ? fill : '#00000000'}
             paddingX={a.isCompact === true ? 'xs' : 1}
-            paddingY={a.kind === 'quiet' ? 'xs' : undefined}
+            // A border brings a tall default padding; a labelled button is cut to a quiet one's height, so a
+            // row of them lines up. An icon button keeps it, to stay as wide as it is tall.
+            paddingY={a.kind === 'quiet' || a.svg === undefined ? 'xs' : undefined}
             backgroundColor={fill}
             // A hover style may not hold undefined, so a filled or quiet button and the terminal only join the group.
             hover={isFilled || isTerminal || a.kind === 'quiet' ? { scope } : { scope, backgroundColor: TINT.buttonHover }}
@@ -1056,7 +1058,8 @@ export const register: Register = on => {
           value={v.drafts['reason:' + d.id] ?? ''}
           onInput={value => void setDraft('reason:' + d.id, value)}
           onSubmit={() => void decide(d, 'deny')}
-          submitLabel="deny"
+          // The desktop app draws a field's submit label as a button, which would repeat ✕ Deny below.
+          submitLabel={isBoxButton ? undefined : 'deny'}
         />
         {actionRow('d-act-' + d.id, [
           {
@@ -1234,7 +1237,9 @@ export const register: Register = on => {
               value={draft}
               onInput={value => void setDraft(key, value)}
               onSubmit={() => void (isNote ? addNote(c) : sendMessage(c))}
-              submitLabel={isNote ? 'save' : 'send'}
+              // The desktop app draws a submit label as a button beside the field, which repeated Save note
+              // and Send; the terminal shows it as a key hint.
+              submitLabel={isBoxButton ? undefined : isNote ? 'save' : 'send'}
             />
             {/* VS Code draws the field's own submit button beside it, so a second one would repeat it. */}
             {actionRow('row-' + key, [], isNativeButton ? [cancel] : [cancel, submit])}
