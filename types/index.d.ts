@@ -52,6 +52,13 @@ export type Brief = {
   pendingAt?: number
 }
 
+// What a session is waiting for you to answer: a question it asked with options (AskUserQuestion),
+// or a plan for you to approve (ExitPlanMode). Read from its transcript: the call has no result yet.
+export type Ask = {
+  kind: 'question' | 'plan'
+  questions: { question: string; options: string[] }[]
+}
+
 // One session from the last 7 days, merged from its transcript, the desktop
 // app's own record of it (if any) and its desk record (if it loads the desk).
 export type Card = {
@@ -64,6 +71,7 @@ export type Card = {
   lastAsk: string
   brief: string
   needsAction: string
+  ask?: Ask
   isLive: boolean
   isWorking: boolean
   hasDesk: boolean
@@ -78,6 +86,8 @@ export type Snapshot = {
   notes: Note[]
   held: string[]
   hidden: Record<string, number>
+  // Sessions pinned to the top, with when they were pinned.
+  pinned: Record<string, number>
   // The minute it was built, so "3m ago" text redraws as time passes.
   minute: number
 }

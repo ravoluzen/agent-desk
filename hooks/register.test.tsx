@@ -19,6 +19,8 @@ const PANE = {
 // a decision it waits on, and a note.
 const STORE: Record<string, unknown> = {
   'session:self-sid': { sid: 'self-sid', label: 'my-app · self-s', updatedAt: NOW, seenAt: NOW, events: [] },
+  // A spare the desktop app started in the background: it loaded the desk and never ran anything.
+  'session:spare-sid': { sid: 'spare-sid', label: 'my-app · spare-', updatedAt: NOW, seenAt: NOW, events: [] },
   'session:other-sid': {
     sid: 'other-sid',
     label: 'my-app · other-',
@@ -81,6 +83,11 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     expect((await ui.find({ type: 'Text', text: /WAITING ON YOU/ })) !== undefined).toBe(true)
     expect((await ui.find({ type: 'Text', text: /git push/ }))?.text).toBe('Bash: git push')
     expect((await ui.find({ type: 'Text', text: /check the PR first/ })) !== undefined).toBe(true)
+    // A card titled by its desk label ('my-app · other-') does not repeat the ID in the line under it.
+    expect(drawnText(await ui.drawn()).includes('other-si')).toBe(false)
+    // A session that never ran anything gets no card; this one keeps its own.
+    expect(drawnText(await ui.drawn()).includes('spare-')).toBe(false)
+    expect(drawnText(await ui.drawn()).includes('this session')).toBe(true)
     // Help is a popup: the ? icon opens it, its Close button closes it, and opening the filter closes it.
     expect(await ui.find({ type: 'Text', text: /Only you see it/ })).toBe(undefined)
     await ui.press({ key: 'help-btn' })
@@ -178,7 +185,7 @@ test('on Windows a closed terminal session shows its folder name and offers a Po
 
     return (e as { path: string }).path.endsWith(PROJECTS)
       ? { value: [{ ...entry, name: 'C--work-my-app', kind: 'dir' }] }
-      : { value: [{ ...entry, name: 'win-sid.jsonl', kind: 'file' }] }
+      : { value: [{ ...entry, name: 'win-session-id.jsonl', kind: 'file' }] }
   })
   on('fs.read', () => ({ value: JSON.stringify(ROW) + '\n' }))
   on('store.keys', () => ({ value: [] }))
@@ -207,8 +214,108 @@ test('on Windows a closed terminal session shows its folder name and offers a Po
   const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
   expect((await ui.find({ type: 'Text', text: /^my-app · Terminal/ })) !== undefined).toBe(true)
   expect(drawnText(await ui.drawn()).includes('C:\\work')).toBe(false)
-  expect(await ui.find({ type: 'Button', key: 'resume:win-sid' })).toBe(undefined)
-  await ui.press({ key: 'copy:win-sid' })
-  expect(copied).toBe("Set-Location -LiteralPath 'C:\\work\\my-app'; claude --resume win-sid")
+  expect(await ui.find({ type: 'Button', key: 'resume:win-session-id' })).toBe(undefined)
+  await ui.press({ key: 'copy:win-session-id' })
+  expect(copied).toBe("Set-Location -LiteralPath 'C:\\work\\my-app'; claude --resume win-session-id")
+  // The icon beside the short ID copies the whole ID.
+  await ui.press({ key: 'copy-id:win-session-id' })
+  expect(copied).toBe('win-session-id')
+  await ui.unmount()
+})
+
+test('a session waiting on a question goes on top with its options; a pinned one gets its own section', async ($, on) => {
+  const PROJECTS = '/Users/me/.claude/projects'
+  const asker = [
+    { type: 'user', cwd: '/work/my-app', entrypoint: 'cli', message: { content: 'set up the database' } },
+    {
+      type: 'assistant',
+      message: {
+        content: [
+          {
+            type: 'tool_use',
+            id: 'toolu_1',
+            name: 'AskUserQuestion',
+            input: { questions: [{ question: 'Which database should it use?', header: 'Database', multiSelect: false, options: [{ label: 'Postgres', description: 'a server' }, { label: 'SQLite', description: 'a file' }] }] },
+          },
+        ],
+      },
+    },
+  ]
+  const quiet = [
+    { type: 'user', cwd: '/work/my-app', entrypoint: 'cli', message: { content: 'tidy the readme' } },
+    { type: 'assistant', message: { content: [{ type: 'text', text: 'Done.' }] } },
+  ]
+  // Asked, and the answer came back: nothing waits on you.
+  const answered = [
+    asker[0],
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'toolu_2', name: 'ExitPlanMode', input: { plan: 'p' } }] } },
+    { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_2', content: 'approved' }] } },
+  ]
+  const transcripts: Record<string, unknown[]> = { 'asker-session.jsonl': asker, 'quiet-session.jsonl': quiet, 'answered-session.jsonl': answered }
+  const lines = (rows: unknown[]) => rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+  // A store that keeps what is written, so a pin lands.
+  const store = new Map<string, { value: unknown; version: number }>()
+  on('session.id', () => ({ value: 'self-sid' }))
+  on('session.info', () => ({ value: { transcriptPath: '', platform: 'macos' } }))
+  on('session.cwd', () => ({ value: '/work/my-app' }))
+  on('clock.now', () => ({ value: NOW }))
+  on('env.get', (_, e) => ({ value: (e as { name: string }).name === 'HOME' ? '/Users/me' : undefined }))
+  on('fs.exists', (_, e) => ({ value: (e as { path: string }).path.endsWith(PROJECTS) }))
+  on('fs.list', (_, e) => {
+    const entry = { size: 200, mtimeMs: NOW - 2 * 3_600_000, isLink: false }
+
+    return (e as { path: string }).path.endsWith(PROJECTS)
+      ? { value: [{ ...entry, name: 'proj', kind: 'dir' }] }
+      : { value: Object.keys(transcripts).map(name => ({ ...entry, name, kind: 'file' })) }
+  })
+  on('fs.read', (_, e) => ({ value: lines(transcripts[(e as { path: string }).path.split('/').at(-1) ?? ''] ?? []) }))
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.get', (_, e) => {
+    const ask = e as { key: string; isVersioned?: true }
+    const got = store.get(ask.key)
+
+    return ask.isVersioned === true ? { value: got?.value, version: got?.version ?? 0 } : { value: got?.value }
+  })
+  on('store.set', (_, e) => {
+    const ask = e as { key: string; value: unknown; ifVersion?: number }
+    const version = store.get(ask.key)?.version ?? 0
+    if (ask.ifVersion !== undefined && ask.ifVersion !== version) return { value: { isSet: false, version } }
+    store.set(ask.key, { value: ask.value, version: version + 1 })
+
+    return { value: { isSet: true, version: version + 1 } }
+  })
+  on('store.delete', (_, e) => {
+    store.delete((e as { key: string }).key)
+
+    return { value: { isDeleted: true, version: 0 } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('command.register', () => ({ value: { command: 'agent-desk' } }))
+  on('session.surfaces', () => ({ value: [] }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: (e as { cwd: string }).cwd }))
+
+  await $.session.start({ cwd: '/work/my-app', surface: null, isInteractive: true })
+  await $.command.run({
+    command: 'agent-desk',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /NEEDS YOUR INPUT · 1/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /asked you/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /Which database should it use\?/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /○ SQLite/ })) !== undefined).toBe(true)
+  // EARLIER holds the quiet and answered sessions, and this one (its desk record, with no transcript here).
+  expect((await ui.find({ type: 'Text', text: /EARLIER THIS WEEK · 3/ })) !== undefined).toBe(true)
+  expect(await ui.find({ type: 'Text', text: /PINNED/ })).toBe(undefined)
+  // Pinning moves the quiet session out of EARLIER into PINNED; each card shows once.
+  await ui.press({ key: 'pin:quiet-session' })
+  await ui.redraw()
+  expect((await ui.find({ type: 'Text', text: /PINNED · 1/ })) !== undefined).toBe(true)
+  expect((await ui.find({ type: 'Text', text: /EARLIER THIS WEEK · 2/ })) !== undefined).toBe(true)
+  expect((await ui.findAll({ type: 'Button', key: 'pin:quiet-session' })).length).toBe(1)
+  expect((await ui.find({ type: 'Button', key: 'pin:quiet-session' }))?.props.label).toBe('Unpin')
   await ui.unmount()
 })

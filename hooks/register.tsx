@@ -2,6 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, RenderChildren, Space } from 'claude-code'
 
 import type {
+  Ask,
   Brief,
   Card,
   Decision,
@@ -26,6 +27,9 @@ const BRIEF_KEY = 'brief:'
 const NOTES_KEY = 'notes'
 const HELD_KEY = 'held'
 const HIDDEN_KEY = 'hidden'
+const PINNED_KEY = 'pinned'
+// Tools that stop a session until you answer: a question with options, or a plan to approve.
+const ASK_TOOLS = new Set(['AskUserQuestion', 'ExitPlanMode'])
 const MINUTE_MS = 60 * 1000
 const DAY_MS = 24 * 60 * MINUTE_MS
 const KEEP_MS = 7 * DAY_MS
@@ -33,6 +37,11 @@ const KEEP_MS = 7 * DAY_MS
 // colour: a mid grey reads on light and dark alike.
 const ICON_GREY = '#767676'
 const icon = (body: string) => `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 22 18'>${body}</svg>`
+// Two overlapping sheets, the usual copy mark: copies a session's full ID.
+const COPY_ICON = icon(
+  `<path d='M9 11.5H7A1.5 1.5 0 0 1 5.5 10V4.5A1.5 1.5 0 0 1 7 3h4.5A1.5 1.5 0 0 1 13 4.5V6' fill='none' stroke='${ICON_GREY}' stroke-width='1.4' stroke-linecap='round'/>` +
+    `<rect x='9' y='6' width='7.5' height='8.5' rx='1.5' fill='none' stroke='${ICON_GREY}' stroke-width='1.4'/>`,
+)
 // The time filters, in order. `earlier` heads the sessions not working or waiting on you.
 type RangeOption = { key: Range; label: string; phrase: string; earlier: string }
 const WEEK: RangeOption = { key: 'week', label: 'Last week', phrase: 'active in the last week', earlier: 'EARLIER THIS WEEK' }
@@ -80,8 +89,6 @@ const TINT = {
   buttonHover: '#8080802c',
   permission: '#5769f71f',
   warning: '#e0a8221f',
-  // A quiet button's hover on a note: the note's amber a step darker, as grey looked muddy on it.
-  warningHover: '#e0a82240',
 }
 type Tone = keyof typeof TINT
 
@@ -92,10 +99,11 @@ const EMPTY: Snapshot = {
   notes: [],
   held: [],
   hidden: {},
+  pinned: {},
   minute: 0,
 }
 const snapshot = atom({ plugin: 'agent-desk', key: 'snapshot' } as const, EMPTY, {
-  shape: 'snapshot-2',
+  shape: 'snapshot-3',
 })
 const view = atom(
   { plugin: 'agent-desk', key: 'view' } as const,
@@ -118,6 +126,7 @@ type Transcript = {
   lastReply: string
   replyKey: string
   context: string
+  ask?: Ask
 }
 
 // The desktop app's own record of a session: its title and its post-turn status.
@@ -238,6 +247,21 @@ function textOf(row: Row): string {
   return clean.startsWith('<') ? '' : clean
 }
 
+function askOf(use: Row): Ask {
+  if (use.name !== 'AskUserQuestion') return { kind: 'plan', questions: [] }
+  const questions: Row[] = Array.isArray(use.input?.questions) ? use.input.questions : []
+
+  return {
+    kind: 'question',
+    questions: questions.map(q => ({
+      question: oneLine(String(q?.question ?? ''), 200),
+      options: (Array.isArray(q?.options) ? (q.options as Row[]) : [])
+        .map(o => oneLine(String(o?.label ?? ''), 80))
+        .filter(label => label !== ''),
+    })),
+  }
+}
+
 function parseTail(sid: string, mtime: number, text: string, isCut: boolean, before?: Transcript): Transcript {
   const lines = text.split('\n')
   if (isCut) lines.shift()
@@ -254,6 +278,7 @@ function parseTail(sid: string, mtime: number, text: string, isCut: boolean, bef
   }
   let aiTitle = ''
   let customTitle = ''
+  let pendingAsk: { id: string; ask: Ask } | undefined
   const turns: string[] = []
   for (const line of lines) {
     if (line === '') continue
@@ -269,6 +294,15 @@ function parseTail(sid: string, mtime: number, text: string, isCut: boolean, bef
     if (row.type === 'custom-title' && typeof row.customTitle === 'string') customTitle = row.customTitle
     if (row.type === 'last-prompt' && typeof row.lastPrompt === 'string') found.lastAsk = row.lastPrompt
     const words = textOf(row)
+    // A question or plan stays open until its call gets a result, or you write something after it.
+    // ponytail: a session closed while asking keeps showing the question until it leaves the week.
+    if (row.type === 'user' && words !== '') pendingAsk = undefined
+    if (row.isSidechain !== true && Array.isArray(row.message?.content)) {
+      for (const block of row.message.content as Row[]) {
+        if (block?.type === 'tool_result' && block.tool_use_id === pendingAsk?.id) pendingAsk = undefined
+        if (block?.type === 'tool_use' && ASK_TOOLS.has(String(block.name))) pendingAsk = { id: String(block.id), ask: askOf(block) }
+      }
+    }
     if (words === '') continue
     if (row.type === 'user') {
       found.lastAsk = words
@@ -281,6 +315,7 @@ function parseTail(sid: string, mtime: number, text: string, isCut: boolean, bef
   }
   found.title = customTitle || aiTitle || (before?.title ?? '')
   found.context = turns.slice(-6).join('\n\n').slice(-6000)
+  found.ask = pendingAsk?.ask
 
   return found
 }
@@ -516,6 +551,7 @@ async function refresh($: Dollar): Promise<void> {
         lastAsk: oneLine(t.lastAsk, 200),
         brief: d?.status || b?.text || oneLine(t.lastReply, 240),
         needsAction: d?.needsAction ?? '',
+        ask: t.ask,
         isLive: t.sid === self || (desk?.seenAt ?? 0) > now - LIVE_MS,
         isWorking: now - t.mtime < WORKING_MS || last?.status === 'running' || last?.status === 'waiting',
         hasDesk: desk !== undefined,
@@ -524,9 +560,12 @@ async function refresh($: Dollar): Promise<void> {
       })
     }
     // A session that reports to the desk but whose transcript is not on this
-    // machine's disk (another config dir) still gets a card.
+    // machine's disk (another config dir) still gets a card. One that never ran a tool is skipped: the
+    // desktop app starts spare sessions in the background, each loads the desk, and most are retired
+    // unused, with nothing to resume or open. This session keeps its card.
     for (const desk of desks.values()) {
       if (listed.has(desk.sid)) continue
+      if (desk.events.length === 0 && desk.sid !== self) continue
       const last = desk.events.at(-1)
       cards.push({
         sid: desk.sid,
@@ -571,6 +610,7 @@ async function refresh($: Dollar): Promise<void> {
       notes: ((await $.store.get(NOTES_KEY)) as Note[] | undefined) ?? [],
       held: ((await $.store.get(HELD_KEY)) as string[] | undefined) ?? [],
       hidden,
+      pinned: ((await $.store.get(PINNED_KEY)) as Record<string, number> | undefined) ?? {},
       minute: Math.floor(now / MINUTE_MS),
     }
     const json = JSON.stringify(next)
@@ -750,6 +790,19 @@ export const register: Register = on => {
       await refresh($)
     }
 
+    // A pin is shared by every desk, like Hide, and stays until it is taken off.
+    const togglePin = async (sid: string) => {
+      const at = await $.clock.now()
+      await change<Record<string, number>>($, PINNED_KEY, cur => {
+        const rest = { ...(cur ?? {}) }
+        if (rest[sid] === undefined) return { ...rest, [sid]: at }
+        delete rest[sid]
+
+        return rest
+      })
+      await refresh($)
+    }
+
     const setHidden = async (sid: string, isHidden: boolean) => {
       const at = await $.clock.now()
       await change<Record<string, number>>($, HIDDEN_KEY, cur => {
@@ -834,8 +887,11 @@ export const register: Register = on => {
       await copyResume(c, surface)
     }
 
-    const copyResume = async (c: Card, surface: Parameters<typeof $.ui.copy>[0]['surface']) => {
-      const text = resumeCommand(c)
+    const copyResume = (c: Card, surface: Parameters<typeof $.ui.copy>[0]['surface']) =>
+      copyText(resumeCommand(c), surface, `Resume command copied. Paste it in ${platform === 'windows' ? 'PowerShell' : 'a terminal'}.`)
+
+    // Where nothing can copy, the toast shows the text itself to copy by hand.
+    const copyText = async (text: string, surface: Parameters<typeof $.ui.copy>[0]['surface'], done: string) => {
       const copied = await $.ui.copy({ text, surface })
       if (copied.isCopied === false) {
         const clipboard = platform === 'macos' ? 'pbcopy' : platform === 'windows' ? 'clip' : ''
@@ -846,7 +902,7 @@ export const register: Register = on => {
           return
         }
       }
-      $.ui.toast(`Resume command copied. Paste it in ${platform === 'windows' ? 'PowerShell' : 'a terminal'}.`)
+      $.ui.toast(done)
     }
 
     const titleOf = (sid: string) => snap.cards.find(c => c.sid === sid)?.title ?? sid.slice(0, 8)
@@ -874,19 +930,19 @@ export const register: Register = on => {
       key: string
       label: string
       onPress: (press: { surface: Parameters<typeof $.ui.copy>[0]['surface'] }) => unknown
-      // filled: the one main action of its row. quiet: dim until hovered (Hide, Cancel, Deny).
+      // filled: the one main action of its row. quiet: dim, with a square fill only while hovered (Pin, Hide, Cancel).
       kind?: 'filled' | 'quiet'
       // A toggle whose box is open draws its label in its colour.
       isOn?: boolean
       color?: string
       // An icon button draws this SVG in place of its label (the terminal shows the label).
       svg?: string
-      // A quiet button on a tinted surface hovers in that surface's colour, not grey.
-      hoverFill?: string
+      // A small icon with little padding, to sit inside a line of footnote text.
+      isCompact?: boolean
     }
     // A Box has no corner radius, so a rounded border, clear on a pill and the fill's own colour on a
     // filled button, rounds it; the terminal draws a border as box lines, so none there. Hover nudges
-    // the pill's tint a step darker. A quiet action (Hide, Cancel, Deny) has no tint until hovered.
+    // the pill's tint a step darker. A quiet action (Pin, Hide, Cancel) has no tint until hovered.
     // What each action does is told in the help panel, not in tooltips: a hover reveal shows at once,
     // with no delay, and flickered as the pointer crossed a row.
     const pill = (a: Action) => {
@@ -919,16 +975,22 @@ export const register: Register = on => {
       return (
         <Button key={focusKey(a.key)} plain label={a.label} variant={isFilled ? 'primary' : undefined} onPress={a.onPress}>
           <Box
-            borderStyle={isTerminal ? undefined : 'round'}
+            // The desktop app draws its own hover behind a plain button, with corners a plugin can't change:
+            // 6px on a button like a quiet one, or 12px on one holding a bordered or filled Box. So a quiet
+            // one has no border or fill of its own, only that 6px hover, and a little height so a short
+            // label or the copy icon reads as a rectangle, not a pill.
+            borderStyle={isTerminal || a.kind === 'quiet' ? undefined : 'round'}
             borderColor={isFilled ? fill : '#00000000'}
-            paddingX={1}
+            paddingX={a.isCompact === true ? 'xs' : 1}
+            paddingY={a.kind === 'quiet' ? 'xs' : undefined}
             backgroundColor={fill}
-            // A hover style may not hold undefined, so a filled button and the terminal only join the group.
-            hover={isFilled || isTerminal ? { scope } : { scope, backgroundColor: a.hoverFill ?? (a.kind === 'quiet' ? TINT.button : TINT.buttonHover) }}
+            // A hover style may not hold undefined, so a filled or quiet button and the terminal only join the group.
+            hover={isFilled || isTerminal || a.kind === 'quiet' ? { scope } : { scope, backgroundColor: TINT.buttonHover }}
           >
             {a.svg !== undefined && Svg !== undefined ? (
               // 22 by 18 px with one cell of padding a side: as wide as the pill is tall, so it is square.
-              <Svg source={a.svg} alt={a.label} width={22} height={18} />
+              // A compact one keeps the drawing's shape at footnote height.
+              <Svg source={a.svg} alt={a.label} width={a.isCompact === true ? 17 : 22} height={a.isCompact === true ? 14 : 18} />
             ) : (
               <Text
                 size="footnote"
@@ -1026,6 +1088,9 @@ export const register: Register = on => {
     }
 
     const waitingOf = (sid: string) => snap.pending.filter(d => d.sid === sid).length
+    // Waiting on your answer: an open question or plan, or the desktop app's "needs action" once the turn is over.
+    const needsInput = (c: Card) => c.ask !== undefined || (c.needsAction !== '' && c.isWorking === false)
+    const isPinned = (c: Card) => snap.pinned[c.sid] !== undefined
 
     const card = (c: Card) => {
       const isSelf = c.sid === snap.self
@@ -1044,12 +1109,16 @@ export const register: Register = on => {
       const state: { text: string; color?: string } =
         waiting > 0
           ? { text: '● waiting on you', color: 'permission' }
+          : c.ask !== undefined
+            ? { text: c.ask.kind === 'plan' ? '● plan to approve' : '● asked you', color: 'permission' }
           : c.isWorking
             ? { text: '● working', color: 'claude' }
             : c.isLive
               ? { text: `● open · idle ${ago(now - c.lastAt).replace(' ago', '')}`, color: 'success' }
               : { text: `○ last active ${ago(now - c.lastAt)}` }
       const where = [c.project, c.app].filter(one => one !== '').join(' · ')
+      // A session with no transcript on this machine is titled by its desk label, which already ends in its short ID.
+      const isIdInTitle = c.title.includes(c.sid.slice(0, 6))
 
       const list: Action[] = []
       if (c.events.length > 0) {
@@ -1100,9 +1169,16 @@ export const register: Register = on => {
           onPress: () => toggleHold(c.sid),
         })
       }
+      const pinAction: Action = {
+        key: 'pin:' + c.sid,
+        label: isPinned(c) ? 'Unpin' : 'Pin',
+        kind: 'quiet',
+        onPress: () => togglePin(c.sid),
+      }
       const trailing: Action[] =
         isSelf === false
           ? [
+              pinAction,
               {
                 key: 'hide:' + c.sid,
                 label: isHidden ? 'Unhide' : 'Hide',
@@ -1110,7 +1186,7 @@ export const register: Register = on => {
                 onPress: () => setHidden(c.sid, isHidden === false),
               },
             ]
-          : []
+          : [pinAction]
 
       const composer = (kind: 'note' | 'msg') => {
         const isNote = kind === 'note'
@@ -1181,9 +1257,21 @@ export const register: Register = on => {
         >
           <Box flexDirection="column">
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
-              <Text weight="semibold" wrap="truncate-end">
-                {c.title}
-              </Text>
+              <Box flexDirection="row" alignItems="center" columnGap="xs" flexShrink={1}>
+                <Box flexShrink={1}>
+                  <Text weight="semibold" wrap="truncate-end">
+                    {c.title}
+                  </Text>
+                </Box>
+                {pill({
+                  key: 'copy-id:' + c.sid,
+                  label: 'Copy ID',
+                  kind: 'quiet',
+                  svg: COPY_ICON,
+                  isCompact: true,
+                  onPress: press => copyText(c.sid, press.surface, 'Session ID copied.'),
+                })}
+              </Box>
               <Text
                 size="footnote"
                 weight="semibold"
@@ -1195,8 +1283,8 @@ export const register: Register = on => {
             </Box>
             <Text size="footnote" dimColor wrap="truncate-end">
               {where}
-              {where === '' ? '' : ' · '}
-              <Text mono>{c.sid.slice(0, 8)}</Text>
+              {where === '' || isIdInTitle ? '' : ' · '}
+              {isIdInTitle ? '' : <Text mono>{c.sid.slice(0, 8)}</Text>}
               {isSelf ? <Text color="claude"> · this session</Text> : ''}
             </Text>
           </Box>
@@ -1222,6 +1310,31 @@ export const register: Register = on => {
               )}
             </Box>
           )}
+          {c.ask !== undefined && (
+            <Box key={'ask-' + c.sid} flexDirection="column" gap={down('sm')} backgroundColor={tint('permission')} paddingX="sm" paddingY="xs">
+              {c.ask.kind === 'plan' ? (
+                <Text weight="semibold" color="permission">
+                  It has a plan waiting for your approval.
+                </Text>
+              ) : (
+                c.ask.questions.map((q, i) => (
+                  <Box key={'q-' + c.sid + '-' + i} flexDirection="column">
+                    <Text weight="semibold" maxLines={3}>
+                      {q.question}
+                    </Text>
+                    {q.options.map((label, j) => (
+                      <Text key={'o-' + c.sid + '-' + i + '-' + j} size="footnote" wrap="truncate-end">
+                        ○ {label}
+                      </Text>
+                    ))}
+                  </Box>
+                ))
+              )}
+              <Text size="footnote" dimColor>
+                Answer it in that session.
+              </Text>
+            </Box>
+          )}
           {c.needsAction !== '' && (
             <Text color="permission">
               <Text weight="semibold">Needs you: </Text>
@@ -1233,7 +1346,6 @@ export const register: Register = on => {
               key: 'done:' + n.id,
               label: '✓ Done',
               kind: 'quiet',
-              hoverFill: TINT.warningHover,
               onPress: () => doneNote(n.id),
             }
 
@@ -1292,14 +1404,14 @@ export const register: Register = on => {
       )
     }
 
-    // Search and the time filter narrow the sessions only: a decision waiting on you always shows.
+    // Search and the time filter narrow the sessions only: a decision or question waiting on you always shows.
     const isHiddenCard = (c: Card) => (snap.hidden[c.sid] ?? 0) >= c.lastAt
     const range = RANGES.find(r => r.key === v.range) ?? WEEK
     const query = (v.drafts.search ?? '').trim().toLowerCase()
     const startOfToday = new Date(now).setHours(0, 0, 0, 0)
     const isInRange = (c: Card, key: Range) =>
       key === 'now'
-        ? c.isLive || c.isWorking || waitingOf(c.sid) > 0
+        ? c.isLive || c.isWorking || waitingOf(c.sid) > 0 || needsInput(c)
         : key === 'today'
           ? c.lastAt >= startOfToday
           : key === '3d'
@@ -1311,10 +1423,14 @@ export const register: Register = on => {
     const inRange = searched.filter(c => isInRange(c, range.key))
     const shown = inRange.filter(c => isHiddenCard(c) === false)
     const hiddenCards = inRange.filter(isHiddenCard)
-    const current = shown.filter(c => c.isWorking || waitingOf(c.sid) > 0)
-    const earlier = shown.filter(c => c.isWorking === false && waitingOf(c.sid) === 0)
     // The numbers at the top count every session, whatever the filters.
     const listed = snap.cards.filter(c => isHiddenCard(c) === false)
+    // Sessions waiting on your answer go on top, past the filters, as a decision does; each card shows once.
+    const needy = listed.filter(needsInput)
+    const rest = shown.filter(c => needsInput(c) === false)
+    const pinnedCards = rest.filter(isPinned)
+    const current = rest.filter(c => isPinned(c) === false && (c.isWorking || waitingOf(c.sid) > 0))
+    const earlier = rest.filter(c => isPinned(c) === false && c.isWorking === false && waitingOf(c.sid) === 0)
     const workingCount = listed.filter(c => c.isWorking).length
     // A popup floats over what follows it (see `stack`) on a zero-height line under its row, so
     // opening it moves nothing. Opening one closes the other.
@@ -1457,6 +1573,7 @@ export const register: Register = on => {
             WHAT THE STATUS MEANS
           </Text>
           {helpLine('● waiting on you', 'a call it is holding needs your Approve or Deny.', 'permission')}
+          {helpLine('● asked you', 'it asked a question or has a plan for you to approve. The card shows it; answer it in that session.', 'permission')}
           {helpLine('● working', 'the agent is mid-turn.', 'claude')}
           {helpLine('● open · idle', 'the session is open and quiet.', 'success')}
           {helpLine('○ last active', 'the session is closed.')}
@@ -1478,12 +1595,14 @@ export const register: Register = on => {
               ? 'for a terminal session still open: copies the command that reopens it.'
               : 'copies the command that reopens a terminal session where it left off.',
           )}
+          {helpLine('Copy ID', 'the icon beside a session’s short ID copies its full ID.')}
+          {helpLine('Pin', 'keeps a session at the top, under PINNED, until you unpin it.')}
           {helpLine('Hide', 'tucks a session away. It comes back by itself when it does something new.')}
         </Box>
         <Box flexDirection="row" alignItems="center" gap="md">
           <Box flexGrow={1} flexShrink={1}>
             <Text size="footnote" dimColor>
-              Search and the filter narrow the sessions; a decision waiting on you always shows. Enter saves a
+              Search and the filter narrow the sessions; a decision or question waiting on you always shows. Enter saves a
               note or sends a message; Shift+Enter starts a new line.
             </Text>
           </Box>
@@ -1522,7 +1641,7 @@ export const register: Register = on => {
         </Box>,
         <Box key="stats" flexDirection="row" flexWrap="wrap" gap="md">
           {stat(workingCount, 'working', 'claude')}
-          {stat(snap.pending.length, 'waiting on you', 'permission')}
+          {stat(snap.pending.length + needy.length, 'waiting on you', 'permission')}
           {stat(listed.length, 'this week')}
         </Box>,
       ]),
@@ -1532,6 +1651,12 @@ export const register: Register = on => {
           {snap.pending.map(decisionCard)}
         </Box>
       ),
+      needy.length > 0 && (
+        <Box key="needs-input" flexDirection="column" gap="md">
+          {heading('NEEDS YOUR INPUT', needy.length, 'permission')}
+          {needy.map(card)}
+        </Box>
+      ),
       snap.cards.length > 0 && searchRow,
       snap.cards.length > 0 && shown.length === 0 && hiddenCards.length === 0 && (
         <Box key="no-match" flexDirection="column" alignItems="flex-start" gap="sm">
@@ -1539,6 +1664,12 @@ export const register: Register = on => {
             {query === '' ? `No sessions ${range.phrase}.` : `Nothing ${range.phrase} matches “${query}”.`}
           </Text>
           {pill({ key: 'clear-filters', label: 'Clear filters', kind: 'quiet', onPress: clearFilters })}
+        </Box>
+      ),
+      pinnedCards.length > 0 && (
+        <Box key="pinned" flexDirection="column" gap="md">
+          {heading('PINNED', pinnedCards.length)}
+          {pinnedCards.map(card)}
         </Box>
       ),
       current.length > 0 && (

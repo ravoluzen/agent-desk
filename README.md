@@ -1,6 +1,6 @@
 # agent-desk
 
-A Claude Code mod: one pane listing your Claude Code sessions from the last 7 days on this computer. For each session it shows its status and live tool calls, and lets you leave notes, send messages to the agent, and hold, approve or deny its decisions.
+A Claude Code mod: one pane listing your Claude Code sessions from the last 7 days on this computer. For each session it shows its status and live tool calls, and lets you leave notes, send messages to the agent, pin it to the top, and hold, approve or deny its decisions. A session waiting on your answer (a question with options, or a plan to approve) moves to the top and shows what it asked.
 
 ## Install
 
