@@ -1,6 +1,6 @@
 # agent-desk
 
-A Claude Code mod: one pane listing your Claude Code sessions from the last 7 days on this Mac. For each session it shows its status and live tool calls, and lets you leave notes, send messages to the agent, and hold, approve or deny its decisions.
+A Claude Code mod: one pane listing your Claude Code sessions from the last 7 days on this computer. For each session it shows its status and live tool calls, and lets you leave notes, send messages to the agent, and hold, approve or deny its decisions.
 
 ## Install
 
@@ -26,7 +26,7 @@ Type `/agent-desk`. Where the app docks panes beside the chat (the desktop app, 
 
 ## Limits
 
-- macOS only. Resume in Terminal opens Terminal.app; elsewhere it copies the resume command.
+- Built and tested on macOS. On Windows the desk should work but is untested: Resume in Terminal is not offered (copy the resume command instead, a PowerShell line), and desktop-app titles rely on an unverified folder (`%APPDATA%\Claude`).
 - Works in the Claude desktop app, VS Code / Cursor and the terminal. Mobile is untested.
 - Hold works only for sessions that also run the desk.
 - For an idle session with no status line, the desk asks Haiku for a one-line summary of where the work was left, from the end of its transcript. That runs on your Claude account.

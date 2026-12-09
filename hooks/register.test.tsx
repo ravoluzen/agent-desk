@@ -159,3 +159,56 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     await ui.unmount()
   }
 })
+
+test('on Windows a closed terminal session shows its folder name and offers a PowerShell resume command', async ($, on) => {
+  // Home comes from USERPROFILE (no HOME); the transcript is found under it only if that fallback works.
+  const ENV: Record<string, string> = { USERPROFILE: 'C:\\Users\\me' }
+  const PROJECTS = 'C:\\Users\\me/.claude/projects'
+  const ROW = { type: 'user', cwd: 'C:\\work\\my-app', entrypoint: 'cli', message: { content: 'fix the login bug' } }
+  let copied = ''
+  on('session.id', () => ({ value: 'self-sid' }))
+  on('session.info', () => ({ value: { transcriptPath: '', platform: 'windows' } }))
+  on('session.cwd', () => ({ value: 'C:\\work\\my-app' }))
+  on('clock.now', () => ({ value: NOW }))
+  on('env.get', (_, e) => ({ value: ENV[(e as { name: string }).name] }))
+  // The harness runs on macOS and puts the plugin's folder before a path it does not take as absolute.
+  on('fs.exists', (_, e) => ({ value: (e as { path: string }).path.endsWith(PROJECTS) }))
+  on('fs.list', (_, e) => {
+    const entry = { size: 200, mtimeMs: NOW - 2 * 3_600_000, isLink: false }
+
+    return (e as { path: string }).path.endsWith(PROJECTS)
+      ? { value: [{ ...entry, name: 'C--work-my-app', kind: 'dir' }] }
+      : { value: [{ ...entry, name: 'win-sid.jsonl', kind: 'file' }] }
+  })
+  on('fs.read', () => ({ value: JSON.stringify(ROW) + '\n' }))
+  on('store.keys', () => ({ value: [] }))
+  on('store.get', (_, e) => ((e as { isVersioned?: true }).isVersioned === true ? { value: undefined, version: 0 } : { value: undefined }))
+  on('store.set', () => ({ value: { isSet: true, version: 1 } }))
+  on('store.delete', () => ({ value: { isDeleted: true, version: 0 } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.copy', (_, e) => {
+    copied = (e as { text: string }).text
+
+    return { value: { isCopied: true } }
+  })
+  on('ui.toast', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'agent-desk' } }))
+  on('session.surfaces', () => ({ value: [] }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.start', (_, e) => ({ cwd: (e as { cwd: string }).cwd }))
+
+  await $.session.start({ cwd: 'C:\\work\\my-app', surface: null, isInteractive: true })
+  await $.command.run({
+    command: 'agent-desk',
+    args: '',
+    origin: { kind: 'composer' },
+    presentation: { isFullscreen: false, columns: 80 },
+  })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  expect((await ui.find({ type: 'Text', text: /^my-app · Terminal/ })) !== undefined).toBe(true)
+  expect(drawnText(await ui.drawn()).includes('C:\\work')).toBe(false)
+  expect(await ui.find({ type: 'Button', key: 'resume:win-sid' })).toBe(undefined)
+  await ui.press({ key: 'copy:win-sid' })
+  expect(copied).toBe("Set-Location -LiteralPath 'C:\\work\\my-app'; claude --resume win-sid")
+  await ui.unmount()
+})

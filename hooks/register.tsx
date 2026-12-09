@@ -132,6 +132,7 @@ type DesktopRecord = {
 let lastDrawn = ''
 let label = ''
 let home = ''
+let platform = ''
 let editor = ''
 let isBusy = false
 let isBriefing = false
@@ -312,8 +313,16 @@ async function scanTranscripts($: Dollar, now: number): Promise<void> {
 // post-turn status; if the app changes that format, cards fall back to the
 // transcript's own title and the model-written summary.
 async function scanDesktop($: Dollar): Promise<void> {
-  const base = `${home}/Library/Application Support/Claude/claude-code-sessions`
-  if ((await $.fs.exists(base)) === false) return
+  let base = `${home}/Library/Application Support/Claude/claude-code-sessions`
+  if (platform === 'windows') {
+    // ponytail: %APPDATA%\Claude is a guess at the desktop app's folder on Windows that nobody has checked;
+    // where it is wrong, cards show the transcript's own title.
+    const appData = (await $.env.get('APPDATA')) || ''
+    base = appData === '' ? '' : `${appData}/Claude/claude-code-sessions`
+  } else if (platform !== 'macos') {
+    return
+  }
+  if (base === '' || (await $.fs.exists(base)) === false) return
   const seen = new Set<string>()
   for (const account of await $.fs.list(base)) {
     if (account.kind !== 'dir') continue
@@ -353,7 +362,7 @@ async function scanDesktop($: Dollar): Promise<void> {
 async function sessionLabel($: Dollar, sid: string): Promise<string> {
   if (label === '') {
     const cwd = await $.session.cwd()
-    label = `${cwd.split('/').filter(Boolean).at(-1) ?? cwd} · ${sid.slice(0, 6)}`
+    label = `${cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? cwd} · ${sid.slice(0, 6)}`
   }
 
   return label
@@ -500,7 +509,7 @@ async function refresh($: Dollar): Promise<void> {
       cards.push({
         sid: t.sid,
         title: oneLine(d?.title || t.title || t.lastAsk || 'Untitled session', 90),
-        project: t.cwd.split('/').filter(Boolean).at(-1) ?? '',
+        project: t.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? '',
         cwd: t.cwd,
         app,
         lastAt: Math.max(t.mtime, desk?.updatedAt ?? 0),
@@ -610,7 +619,9 @@ async function awaitDecision($: Dollar, request: Decision): Promise<Decision> {
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
-    home = (await $.env.get('HOME')) ?? ''
+    // Windows often sets USERPROFILE and no HOME.
+    home = (await $.env.get('HOME')) || (await $.env.get('USERPROFILE')) || ''
+    platform = (await $.session.info()).platform ?? ''
     // ponytail: the VS Code extension's transcripts do not say which editor ran them; Cursor wins when it is installed.
     editor = (await $.fs.exists(`${home}/.cursor/extensions`)) ? 'Cursor' : 'VS Code'
     lastBeat = await $.clock.now()
@@ -790,12 +801,18 @@ export const register: Register = on => {
     }
 
     const openInApp = async (c: Card) => {
-      // ponytail: macOS `open`; other platforms get the resume command instead.
-      const run = await $.process.run(['open', `claude://claude.ai/epitaxy/${c.desktopId}`])
+      const url = `claude://claude.ai/epitaxy/${c.desktopId}`
+      // `start` takes its first quoted argument as the window title, hence the empty one.
+      const argv = platform === 'macos' ? ['open', url] : platform === 'windows' ? ['cmd', '/c', 'start', '', url] : ['xdg-open', url]
+      const run = await $.process.run(argv)
       if (run.exitCode !== 0) $.ui.toast('Could not open it in the desktop app')
     }
 
-    const resumeCommand = (c: Card) => `cd '${c.cwd.replace(/'/g, `'\\''`)}' && claude --resume ${c.sid}`
+    // PowerShell on Windows, its default shell; a POSIX shell elsewhere.
+    const resumeCommand = (c: Card) =>
+      platform === 'windows'
+        ? `Set-Location -LiteralPath '${c.cwd.replace(/'/g, `''`)}'; claude --resume ${c.sid}`
+        : `cd '${c.cwd.replace(/'/g, `'\\''`)}' && claude --resume ${c.sid}`
 
     // Opens a closed terminal session in a new Terminal window. Terminal runs a `.command` file it is
     // handed, so this needs no permission to control Terminal, as a script telling it to would.
@@ -821,14 +838,15 @@ export const register: Register = on => {
       const text = resumeCommand(c)
       const copied = await $.ui.copy({ text, surface })
       if (copied.isCopied === false) {
-        const run = await $.process.run(['pbcopy'], { stdin: text })
-        if (run.exitCode !== 0) {
+        const clipboard = platform === 'macos' ? 'pbcopy' : platform === 'windows' ? 'clip' : ''
+        const run = clipboard === '' ? undefined : await $.process.run([clipboard], { stdin: text })
+        if (run?.exitCode !== 0) {
           $.ui.toast(text)
 
           return
         }
       }
-      $.ui.toast('Resume command copied. Paste it in a terminal.')
+      $.ui.toast(`Resume command copied. Paste it in ${platform === 'windows' ? 'PowerShell' : 'a terminal'}.`)
     }
 
     const titleOf = (sid: string) => snap.cards.find(c => c.sid === sid)?.title ?? sid.slice(0, 8)
@@ -1066,9 +1084,9 @@ export const register: Register = on => {
         })
       }
       if (isSelf === false && c.desktopId === undefined && c.cwd !== '') {
-        // A closed terminal session reopens in one press; an open one only offers its command.
+        // On macOS a closed terminal session reopens in one press; an open one, or any elsewhere, only offers its command.
         list.push(
-          c.isLive === false && c.isWorking === false
+          c.isLive === false && c.isWorking === false && platform === 'macos'
             ? { key: 'resume:' + c.sid, label: 'Resume in Terminal', onPress: press => resumeInTerminal(c, press.surface) }
             : { key: 'copy:' + c.sid, label: 'Copy resume command', onPress: press => copyResume(c, press.surface) },
         )
@@ -1453,8 +1471,13 @@ export const register: Register = on => {
           {helpLine('↗ Message the agent', 'it reads your message at its next step. Offered while a session is open or was active in the last 30 minutes.', 'planMode')}
           {helpLine('Hold', 'its shell commands and file edits wait for your OK on this desk. Offered for open sessions that run the desk too.', 'permission')}
           {helpLine('Open in app', 'switches to the session in the Claude desktop app.')}
-          {helpLine('Resume in Terminal', 'reopens a closed terminal session where it left off, in a new Terminal window.')}
-          {helpLine('Copy resume command', 'for a terminal session still open: copies the command that reopens it.')}
+          {platform === 'macos' && helpLine('Resume in Terminal', 'reopens a closed terminal session where it left off, in a new Terminal window.')}
+          {helpLine(
+            'Copy resume command',
+            platform === 'macos'
+              ? 'for a terminal session still open: copies the command that reopens it.'
+              : 'copies the command that reopens a terminal session where it left off.',
+          )}
           {helpLine('Hide', 'tucks a session away. It comes back by itself when it does something new.')}
         </Box>
         <Box flexDirection="row" alignItems="center" gap="md">
@@ -1490,7 +1513,7 @@ export const register: Register = on => {
           <Box flexDirection="row" alignItems="center" gap="sm">
             <Box flexGrow={1} flexShrink={1}>
               <Text size="footnote" dimColor>
-                Your Claude Code sessions on this Mac from the last 7 days, newest first.
+                Your Claude Code sessions on this {platform === 'macos' ? 'Mac' : 'computer'} from the last 7 days, newest first.
               </Text>
             </Box>
             {pill(helpToggle)}
