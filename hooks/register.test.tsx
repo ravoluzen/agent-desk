@@ -1,4 +1,4 @@
-import { expect, test } from 'claude-code/testing'
+import { expect, mock, test } from 'claude-code/testing'
 
 const NOW = 1_800_000_000_000
 const PANE = {
@@ -167,6 +167,18 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     expect(keys.includes('note-btn:other-sid')).toBe(true)
     await ui.press({ key: 'log-btn:other-sid~1' })
     expect((await ui.find({ type: 'Text', text: /make test/ })) !== undefined).toBe(true)
+    // A note field opens with autoFocus and loses it once anything in the desk takes focus: the app hands
+    // focus to an autoFocus element whenever focus is lost, and pulled the pane back to the open note.
+    // A text field keeps focus through a scroll; the desk's own updates wait instead (the last test).
+    const noteField = async () => (await ui.findAll({ type: 'Input' })).find(f => f.key === 'note:other-sid')
+    await ui.press({ key: 'note-btn:other-sid' })
+    expect((await noteField())?.props.autoFocus).toBe(true)
+    await $.ui.focus({ component: 'Pane', requestId: 'agent-desk', plugin: 'agent-desk', element: 'note:other-sid', origin: person })
+    await ui.redraw()
+    expect((await noteField())?.props.autoFocus).toBe(undefined)
+    await $.ui.scroll({ component: 'Pane', requestId: 'agent-desk', offset: 2, by: 1, bodyRows: 40, contentRows: 60, origin: person })
+    await ui.redraw()
+    expect((await noteField()) !== undefined).toBe(true)
     await ui.unmount()
   }
 })
@@ -262,7 +274,7 @@ test('a session waiting on a question goes on top with its options; a pinned one
   on('session.id', () => ({ value: 'self-sid' }))
   on('session.info', () => ({ value: { transcriptPath: '', platform: 'macos' } }))
   on('session.cwd', () => ({ value: '/work/my-app' }))
-  on('clock.now', () => ({ value: NOW }))
+  const clock = mock.clock(on, { now: NOW })
   on('env.get', (_, e) => ({ value: (e as { name: string }).name === 'HOME' ? '/Users/me' : undefined }))
   on('fs.exists', (_, e) => ({ value: (e as { path: string }).path.endsWith(PROJECTS) }))
   on('fs.list', (_, e) => {
@@ -296,7 +308,7 @@ test('a session waiting on a question goes on top with its options; a pinned one
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('command.register', () => ({ value: { command: 'agent-desk' } }))
   on('session.surfaces', () => ({ value: [] }))
-  on('clock.every', () => ({ value: undefined }))
+  on('ui.focus', { plugin: '*' }, () => ({}))
   on('session.start', (_, e) => ({ cwd: (e as { cwd: string }).cwd }))
 
   await $.session.start({ cwd: '/work/my-app', surface: null, isInteractive: true })
@@ -321,5 +333,19 @@ test('a session waiting on a question goes on top with its options; a pinned one
   expect((await ui.find({ type: 'Text', text: /EARLIER THIS WEEK · 2/ })) !== undefined).toBe(true)
   expect((await ui.findAll({ type: 'Button', key: 'pin:quiet-session' })).length).toBe(1)
   expect((await ui.find({ type: 'Button', key: 'pin:quiet-session' }))?.props.label).toBe('Unpin')
+  // While a text field has focus the desk's own updates wait, so no redraw pulls the pane back to the
+  // field as you scroll; they resume once focus leaves it. Another desk pins a session meanwhile.
+  const person = { kind: 'person' } as const
+  await ui.press({ key: 'note-btn:answered-session' })
+  await $.ui.focus({ component: 'Pane', requestId: 'agent-desk', plugin: 'agent-desk', element: 'note:answered-session', origin: person })
+  const pinned = store.get('pinned')
+  store.set('pinned', { value: { ...(pinned?.value as object), 'answered-session': NOW }, version: (pinned?.version ?? 0) + 1 })
+  await clock.advance(5000)
+  await ui.redraw()
+  expect((await ui.find({ type: 'Text', text: /PINNED · 1/ })) !== undefined).toBe(true)
+  await $.ui.focus({ component: 'Pane', requestId: 'agent-desk', plugin: 'agent-desk', element: 'pin:quiet-session', origin: person })
+  await clock.advance(5000)
+  await ui.redraw()
+  expect((await ui.find({ type: 'Text', text: /PINNED · 2/ })) !== undefined).toBe(true)
   await ui.unmount()
 })

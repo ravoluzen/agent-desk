@@ -151,12 +151,28 @@ const transcripts = new Map<string, Transcript>()
 // The desktop app keeps the element holding focus in view whenever the desk redraws, so a clicked
 // button pulled the pane back to it as session updates redrew the desk while you scrolled away. When
 // you scroll, that element is drawn under a new key: it leaves the tree and focus goes with it.
+// A text field never drops: losing one threw you out of it and sent the pane to the top. Instead the
+// desk's own updates wait while a field has focus, so nothing redraws to pull the pane back to it.
+// ponytail: a field left focused holds updates for FIELD_HOLD_MS at most, then they resume.
+const FIELD_HOLD_MS = 2 * MINUTE_MS
 let focusedKey: string | undefined
+let focusedAt = 0
+const isFieldHeld = (now: number) =>
+  focusedKey !== undefined && fieldKeys.has(focusedKey) && now - focusedAt < FIELD_HOLD_MS
 const focusDrops = new Map<string, number>()
 const focusKey = (key: string) => {
   const n = focusDrops.get(key)
   return n === undefined ? key : `${key}~${n}`
 }
+const fieldKeys = new Set<string>()
+const fieldKey = (key: string) => {
+  fieldKeys.add(key)
+  return focusKey(key)
+}
+// Whenever focus is lost, the app hands it to an element drawn with autoFocus and pulls the pane to it,
+// so a button dropping on scroll sent you back to an open note. A field is drawn with autoFocus only
+// just after it opens, until anything in the desk takes focus or scrolls.
+let autoFocusKey: string | undefined
 const desktopFiles = new Map<string, { mtime: number; record: DesktopRecord; cliIds: string[] }>()
 
 // Read-modify-write that survives other sessions writing the same key.
@@ -670,7 +686,9 @@ export const register: Register = on => {
       name: 'agent-desk',
       description: 'Open the agent desk: your sessions from the last 7 days, where each was left, notes and holds',
     })
-    $.clock.every(POLL_MS, () => void refresh($))
+    $.clock.every(POLL_MS, async () => {
+      if (isFieldHeld(await $.clock.now()) === false) await refresh($)
+    })
     // With no surface attached yet (the VS Code and Cursor extension attach after the session starts),
     // opening logged a no-surface line in the transcript; session.attach opens it instead.
     if ((await $.session.surfaces()).length > 0) void $.ui.open({ id: DESK, title: 'Agent desk' })
@@ -742,13 +760,18 @@ export const register: Register = on => {
 
   on('ui.focus', { requestId: DESK }, async ($, e, next) => {
     const result = await next(e)
-    if (result.deny === undefined) focusedKey = e.element?.replace(/~\d+$/, '')
+    if (result.deny === undefined) {
+      focusedKey = e.element?.replace(/~\d+$/, '')
+      focusedAt = await $.clock.now()
+      autoFocusKey = undefined
+    }
     return result
   })
   // Decision (product): a click on a card's background still pulls the pane back to the top as you
   // scroll. The pane's own body takes focus there, out of the desk's reach. The author chose to leave it.
   on('ui.scroll', { requestId: DESK }, ($, e, next) => {
-    if (focusedKey !== undefined) {
+    autoFocusKey = undefined
+    if (focusedKey !== undefined && fieldKeys.has(focusedKey) === false) {
       focusDrops.set(focusedKey, (focusDrops.get(focusedKey) ?? 0) + 1)
       focusedKey = undefined
     }
@@ -1021,6 +1044,7 @@ export const register: Register = on => {
       update($, view, cur => {
         const key = kind + ':' + sid
         const isOpening = cur.open[key] !== true
+        if (isOpening) autoFocusKey = key
 
         return { ...cur, open: { ...cur.open, ['note:' + sid]: false, ['msg:' + sid]: false, [key]: isOpening } }
       })
@@ -1053,7 +1077,7 @@ export const register: Register = on => {
           <Text mono>{d.summary === '' ? '(no detail)' : d.summary}</Text>
         </Text>
         <Input
-          key={focusKey('reason:' + d.id)}
+          key={fieldKey('reason:' + d.id)}
           placeholder="Reason (optional; the agent reads it if you deny)"
           value={v.drafts['reason:' + d.id] ?? ''}
           onInput={value => void setDraft('reason:' + d.id, value)}
@@ -1230,8 +1254,8 @@ export const register: Register = on => {
               </Text>
             </Box>
             <Input
-              key={focusKey(key)}
-              {...(focusDrops.has(key) ? {} : { autoFocus: true as const })}
+              key={fieldKey(key)}
+              {...(autoFocusKey === key ? { autoFocus: true as const } : {})}
               rows={3}
               placeholder={isNote ? 'e.g. waiting on review before merging' : 'e.g. stop after this file and wait for me'}
               value={draft}
@@ -1521,7 +1545,7 @@ export const register: Register = on => {
         <Box flexDirection="row" alignItems="center" gap="sm">
           <Box flexGrow={1} flexShrink={1}>
             <Input
-              key={focusKey('search')}
+              key={fieldKey('search')}
               placeholder="Search by title, project or what you asked"
               value={v.drafts.search ?? ''}
               onInput={value => void setDraft('search', value)}
