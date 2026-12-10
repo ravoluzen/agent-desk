@@ -7,10 +7,10 @@ A Claude Code mod: one pane listing your Claude Code sessions from the last 7 da
 Paste this into any Claude Code session, in the desktop app, VS Code or the terminal:
 
 ```
-Install the agent-desk Claude Code mod for me. In the shell, run these two commands:
+Install the agent-desk Claude Code mod for me. In the shell, run these two commands. CLAUDE_CODE_EXECPATH is the claude program this session runs on, so they work even where claude is not on the PATH, as in the desktop app:
 
-claude plugin install agent-desk --marketplace ravoluzen/agent-desk
-claude plugin update agent-desk@agent-desk
+"${CLAUDE_CODE_EXECPATH:-claude}" plugin install agent-desk --marketplace ravoluzen/agent-desk
+"${CLAUDE_CODE_EXECPATH:-claude}" plugin update agent-desk@agent-desk
 
 If either one fails, show me its output and stop. Otherwise tell me the installed version, and that the desk loads in a new session, where /agent-desk opens it.
 ```
