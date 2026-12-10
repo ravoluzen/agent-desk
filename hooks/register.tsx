@@ -20,6 +20,8 @@ import type {
 // this mod also write their tool calls and a heartbeat to $.store, which all
 // sessions share: that is what makes live activity, holds and decisions work.
 const DESK = 'agent-desk'
+// The `open` keys of the desk's popovers and text boxes, of which one is open at a time.
+const POPOVER_KEY = /^(help|filters|search|note:|msg:|reason:)/
 const HOLD_PANE = 'hold-'
 const SESSION_KEY = 'session:'
 const DECISION_KEY = 'decision:'
@@ -91,6 +93,8 @@ const TINT = {
   warning: '#e0a8221f',
 }
 type Tone = keyof typeof TINT
+// On the desktop the card a text field is open for, in the colour of the field's heading, stronger.
+const TYPING_TINT = { note: '#e0a82238', msg: '#48968c38', reason: '#5769f738' }
 
 const EMPTY: Snapshot = {
   self: '',
@@ -172,6 +176,9 @@ const fieldKey = (key: string) => {
 // Whenever focus is lost, the app hands it to an element drawn with autoFocus and pulls the pane to it,
 // so a button dropping on scroll sent you back to an open note. A field is drawn with autoFocus only
 // just after it opens, until anything in the desk takes focus or scrolls.
+// On the desktop a text field drawn among the cards sent the pane to the top. So there the desk's one
+// text field floats over the cards at the top of the view (typingSlot), following the scroll, and the
+// button that opened it gets focus back before it closes.
 let autoFocusKey: string | undefined
 const desktopFiles = new Map<string, { mtime: number; record: DesktopRecord; cliIds: string[] }>()
 
@@ -797,6 +804,16 @@ export const register: Register = on => {
       update($, view, cur => ({ ...cur, open: { ...cur.open, [key]: cur.open[key] !== true } }))
     const close = (key: string) =>
       update($, view, cur => ({ ...cur, open: { ...cur.open, [key]: false } }))
+    // An element that holds focus as it goes (the field, or the Save or Cancel you clicked) sent the pane
+    // to the top: the app hands focus on and scrolls to wherever it lands. So on the desktop focus first
+    // goes back to the button that opened the field, and only then does the field go.
+    const closePopover = async (key: string) => {
+      if (isPopover) {
+        const opener = key === 'search' ? 'search-btn' : key.replace(/^(note|msg|reason):/, '$1-btn:')
+        await $.ui.focus({ requestId: DESK, key: focusKey(opener) }).catch(() => undefined)
+      }
+      await close(key)
+    }
     const draftOf = async (key: string) => ((await read($, view)).drafts[key] ?? '').trim()
 
     const decide = async (d: Decision, verdict: 'approve' | 'deny') => {
@@ -846,7 +863,7 @@ export const register: Register = on => {
       const note: Note = { id: crypto.randomUUID(), sid: c.sid, at: await $.clock.now(), text, isSent: false }
       await change<Note[]>($, NOTES_KEY, list => [...(list ?? []), note].slice(-NOTES_KEPT))
       await setDraft(key, '')
-      await close(key)
+      await closePopover(key)
       await refresh($)
     }
 
@@ -871,7 +888,7 @@ export const register: Register = on => {
       const note: Note = { id: crypto.randomUUID(), sid: c.sid, at: await $.clock.now(), text, isSent: true }
       await change<Note[]>($, NOTES_KEY, list => [...(list ?? []), note].slice(-NOTES_KEPT))
       await setDraft(key, '')
-      await close(key)
+      await closePopover(key)
       $.ui.toast(`Sent to “${c.title}”`)
       await refresh($)
     }
@@ -1019,7 +1036,8 @@ export const register: Register = on => {
             ) : (
               <Text
                 size="footnote"
-                weight={isFilled || a.isOn === true ? 'semibold' : 'medium'}
+                // An open toggle keeps its weight: semibold widened it, and the buttons after it jumped aside.
+                weight={isFilled ? 'semibold' : 'medium'}
                 color={isFilled ? 'inverseText' : a.isOn === true ? a.color : undefined}
                 dimColor={a.kind === 'quiet'}
                 hover={{ scope, dimColor: false }}
@@ -1039,20 +1057,102 @@ export const register: Register = on => {
       </Box>
     )
 
-    // Opening one composer on a card closes the other, so a card never shows two text boxes.
-    const toggleComposer = (sid: string, kind: 'note' | 'msg') =>
+    // One popover or text box open at a time across the desk, so on the desktop the one text field there
+    // is the one just opened (see autoFocusKey).
+    const togglePopover = (key: string) =>
       update($, view, cur => {
-        const key = kind + ':' + sid
         const isOpening = cur.open[key] !== true
         if (isOpening) autoFocusKey = key
+        const open = Object.fromEntries(Object.entries(cur.open).filter(([one]) => POPOVER_KEY.test(one) === false))
 
-        return { ...cur, open: { ...cur.open, ['note:' + sid]: false, ['msg:' + sid]: false, [key]: isOpening } }
+        return { ...cur, open: { ...open, [key]: isOpening } }
       })
+    const toggleField = async (key: string) => {
+      await togglePopover(key)
+      if (isPopover && (await read($, view)).open[key] === true) await $.ui.focus({ requestId: DESK, key: focusKey(key) }).catch(() => undefined)
+    }
+    const toggleComposer = (sid: string, kind: 'note' | 'msg') => toggleField(kind + ':' + sid)
     const cancelComposer = async (key: string) => {
       await setDraft(key, '')
-      await close(key)
+      await closePopover(key)
     }
+    const isPopover = isBoxButton && isDesk
+    // On the desktop the one text field open, over the top of the view (typingSlot).
+    const typingKey = isPopover ? Object.keys(v.open).find(key => v.open[key] === true && /^(search|note:|msg:|reason:)/.test(key)) : undefined
+    const autoFocusOf = (key: string) => (autoFocusKey === key ? { autoFocus: true as const } : {})
 
+    // On the desktop it floats at the top of the view: the window's first row, read again on every scroll.
+    const typingBox = (key: string, heading: string, hint: string, color: string | undefined, parts: RenderChildren[]) => {
+      const body = [
+        <Box key={'head-' + key} flexDirection="column">
+          <Text weight="semibold" color={color} wrap="truncate-end">
+            {heading}
+          </Text>
+          <Text size="footnote" dimColor>
+            {hint}
+          </Text>
+        </Box>,
+        ...parts,
+      ]
+
+      return isPopover ? (
+        // Square: as wide as the desk, round corners showed the cards through them.
+        popup('box-' + key, { left: 0, right: 0, top: (e.props.scroll?.offset ?? 0) + 0.4 }, body, 'single')
+      ) : (
+        <Box key={'box-' + key} flexDirection="column" gap={down('sm')} borderStyle="round" borderDimColor paddingX="md" paddingY={down('sm')}>
+          {body}
+        </Box>
+      )
+    }
+    // A note or message box: in its card, or on the desktop over the top of the view (typingSlot).
+    const composer = (c: Card, kind: 'note' | 'msg') => {
+      const isNote = kind === 'note'
+      const key = kind + ':' + c.sid
+      const submit: Action = {
+        key: 'submit-' + key,
+        label: isNote ? 'Save note' : 'Send',
+        kind: 'filled',
+        onPress: () => (isNote ? addNote(c) : sendMessage(c)),
+      }
+      const cancel: Action = { key: 'cancel-' + key, label: 'Cancel', kind: 'quiet', onPress: () => cancelComposer(key) }
+
+      return typingBox(
+        key,
+        isNote ? `${pin}New note for yourself${isPopover ? ` · ${c.title}` : ''}` : `↗ Message to “${c.title}”`,
+        isNote
+          ? 'Stays pinned to this card until you mark it done. The agent never sees it.'
+          : 'Arrives in that session’s chat as a message from you. The agent reads it at its next step, even mid-task.',
+        isNote ? 'warning' : 'planMode',
+        [
+          <Input
+            key={fieldKey(key)}
+            {...autoFocusOf(key)}
+            rows={3}
+            placeholder={isNote ? 'e.g. waiting on review before merging' : 'e.g. stop after this file and wait for me'}
+            value={v.drafts[key] ?? ''}
+            onInput={value => void setDraft(key, value)}
+            onSubmit={() => void (isNote ? addNote(c) : sendMessage(c))}
+            // The desktop app draws a submit label as a button beside the field, which repeated Save note
+            // and Send; the terminal shows it as a key hint.
+            submitLabel={isBoxButton ? undefined : isNote ? 'save' : 'send'}
+          />,
+          // VS Code draws the field's own submit button beside it, so a second one would repeat it.
+          actionRow('row-' + key, [], isNativeButton ? [cancel] : [cancel, submit]),
+        ],
+      )
+    }
+    const reasonField = (d: Decision) => (
+      <Input
+        key={fieldKey('reason:' + d.id)}
+        {...autoFocusOf('reason:' + d.id)}
+        placeholder="Reason (optional; the agent reads it if you deny)"
+        value={v.drafts['reason:' + d.id] ?? ''}
+        onInput={value => void setDraft('reason:' + d.id, value)}
+        onSubmit={() => void decide(d, 'deny')}
+        // The desktop app draws a field's submit label as a button, which would repeat ✕ Deny.
+        submitLabel={isBoxButton ? undefined : 'deny'}
+      />
+    )
     const decisionCard = (d: Decision) => (
       <Box
         key={'d-' + d.id}
@@ -1060,7 +1160,7 @@ export const register: Register = on => {
         gap={down('sm')}
         borderStyle="round"
         borderColor="permission"
-        backgroundColor={tint('permission')}
+        backgroundColor={typingKey === 'reason:' + d.id ? TYPING_TINT.reason : tint('permission')}
         paddingX="md"
         paddingY={down('sm')}
       >
@@ -1076,15 +1176,7 @@ export const register: Register = on => {
           <Text weight="semibold">{d.tool}: </Text>
           <Text mono>{d.summary === '' ? '(no detail)' : d.summary}</Text>
         </Text>
-        <Input
-          key={fieldKey('reason:' + d.id)}
-          placeholder="Reason (optional; the agent reads it if you deny)"
-          value={v.drafts['reason:' + d.id] ?? ''}
-          onInput={value => void setDraft('reason:' + d.id, value)}
-          onSubmit={() => void decide(d, 'deny')}
-          // The desktop app draws a field's submit label as a button, which would repeat ✕ Deny below.
-          submitLabel={isBoxButton ? undefined : 'deny'}
-        />
+        {isPopover === false && reasonField(d)}
         {actionRow('d-act-' + d.id, [
           {
             key: 'approve:' + d.id,
@@ -1098,6 +1190,18 @@ export const register: Register = on => {
             label: '✕ Deny',
             onPress: () => decide(d, 'deny'),
           },
+          ...(isPopover
+            ? [
+                {
+                  key: 'reason-btn:' + d.id,
+                  label: 'Deny with a reason',
+                  kind: 'quiet' as const,
+                  isOn: v.open['reason:' + d.id] === true,
+                  color: 'permission',
+                  onPress: () => toggleField('reason:' + d.id),
+                },
+              ]
+            : []),
         ])}
       </Box>
     )
@@ -1215,61 +1319,7 @@ export const register: Register = on => {
             ]
           : [pinAction]
 
-      const composer = (kind: 'note' | 'msg') => {
-        const isNote = kind === 'note'
-        const key = isNote ? noteKey : msgKey
-        const color = isNote ? 'warning' : 'planMode'
-        const draft = v.drafts[key] ?? ''
-        const submit: Action = {
-          key: 'submit-' + key,
-          label: isNote ? 'Save note' : 'Send',
-          kind: 'filled',
-          onPress: () => (isNote ? addNote(c) : sendMessage(c)),
-        }
-        const cancel: Action = {
-          key: 'cancel-' + key,
-          label: 'Cancel',
-          kind: 'quiet',
-          onPress: () => cancelComposer(key),
-        }
-
-        return (
-          <Box
-            key={'box-' + key}
-            flexDirection="column"
-            gap={down('sm')}
-            borderStyle="round"
-            borderDimColor
-            paddingX="md"
-            paddingY={down('sm')}
-          >
-            <Box flexDirection="column">
-              <Text weight="semibold" color={color} wrap="truncate-end">
-                {isNote ? `${pin}New note for yourself` : `↗ Message to “${c.title}”`}
-              </Text>
-              <Text size="footnote" dimColor>
-                {isNote
-                  ? 'Stays pinned to this card until you mark it done. The agent never sees it.'
-                  : 'Arrives in that session’s chat as a message from you. The agent reads it at its next step, even mid-task.'}
-              </Text>
-            </Box>
-            <Input
-              key={fieldKey(key)}
-              {...(autoFocusKey === key ? { autoFocus: true as const } : {})}
-              rows={3}
-              placeholder={isNote ? 'e.g. waiting on review before merging' : 'e.g. stop after this file and wait for me'}
-              value={draft}
-              onInput={value => void setDraft(key, value)}
-              onSubmit={() => void (isNote ? addNote(c) : sendMessage(c))}
-              // The desktop app draws a submit label as a button beside the field, which repeated Save note
-              // and Send; the terminal shows it as a key hint.
-              submitLabel={isBoxButton ? undefined : isNote ? 'save' : 'send'}
-            />
-            {/* VS Code draws the field's own submit button beside it, so a second one would repeat it. */}
-            {actionRow('row-' + key, [], isNativeButton ? [cancel] : [cancel, submit])}
-          </Box>
-        )
-      }
+      const typingFor = typingKey === noteKey ? 'note' : typingKey === msgKey ? 'msg' : undefined
 
       return (
         <Box
@@ -1279,10 +1329,10 @@ export const register: Register = on => {
           borderStyle={isTerminal || waiting > 0 ? 'round' : undefined}
           borderColor={waiting > 0 ? 'permission' : undefined}
           borderDimColor={waiting === 0}
-          backgroundColor={tint('card')}
+          backgroundColor={typingFor === undefined ? tint('card') : TYPING_TINT[typingFor]}
           paddingX="md"
           paddingY={down('sm')}
-          hover={isTerminal ? undefined : { backgroundColor: TINT.cardHover }}
+          hover={isTerminal || typingFor !== undefined ? undefined : { backgroundColor: TINT.cardHover }}
         >
           <Box flexDirection="column">
             <Box flexDirection="row" justifyContent="space-between" alignItems="center" gap="sm">
@@ -1403,8 +1453,8 @@ export const register: Register = on => {
             </Text>
           )}
           {actionRow('act-' + c.sid, list, trailing)}
-          {isNoteOpen && composer('note')}
-          {isMsgOpen && composer('msg')}
+          {isNoteOpen && isPopover === false && composer(c, 'note')}
+          {isMsgOpen && isPopover === false && composer(c, 'msg')}
           {isLogOpen && (
             <Box
               key={'log-' + c.sid}
@@ -1463,9 +1513,12 @@ export const register: Register = on => {
     const workingCount = listed.filter(c => c.isWorking).length
     // A popup floats over what follows it (see `stack`) on a zero-height line under its row, so
     // opening it moves nothing. Opening one closes the other.
-    const togglePopup = (key: 'help' | 'filters') =>
-      update($, view, cur => ({ ...cur, open: { ...cur.open, help: false, filters: false, [key]: cur.open[key] !== true } }))
-    const popup = (key: string, place: { left?: number; right?: number; width?: number }, children: RenderChildren) =>
+    const popup = (
+      key: string,
+      place: { left?: number; right?: number; width?: number; top?: number },
+      children: RenderChildren,
+      borderStyle: 'round' | 'single' = 'round',
+    ) =>
       isNativeButton ? (
         // VS Code draws a floating box without its fill, over the cards, so there it pushes them down.
         <Box key={key} flexDirection="column" gap={down('xs')} borderStyle="round" borderDimColor paddingX={1} paddingY={down('xs')} marginTop={down('xs')}>
@@ -1479,7 +1532,7 @@ export const register: Register = on => {
           {...place}
           // inverseText is the colour behind the text, so the popup is opaque in light and dark.
           backgroundColor="inverseText"
-          borderStyle="round"
+          borderStyle={borderStyle}
           borderDimColor
         >
           {/* The padding sits inside: on the outer box it widened it past the pane's right edge. */}
@@ -1538,19 +1591,31 @@ export const register: Register = on => {
       isOn: v.open.filters === true,
       // A filled funnel: a filter other than the last week is on.
       svg: icon(`<path d='M5 4h12l-4.6 5.4v4.1l-2.8 1.4V9.4Z' fill='${range.key === WEEK.key ? 'none' : ICON_GREY}' stroke='${ICON_GREY}' stroke-width='1.5' stroke-linejoin='round'/>`),
-      onPress: () => togglePopup('filters'),
+      onPress: () => togglePopover('filters'),
+    }
+    const searchField = (
+      <Input
+        key={fieldKey('search')}
+        {...autoFocusOf('search')}
+        placeholder="Search by title, project or what you asked"
+        value={v.drafts.search ?? ''}
+        onInput={value => void setDraft('search', value)}
+        onSubmit={value => void setDraft('search', value)}
+      />
+    )
+    // On the desktop the search field opens over the top of the view; the desk narrows as you type.
+    const searchToggle: Action = {
+      key: 'search-btn',
+      label: query === '' ? 'Search by title, project or what you asked' : `Search: “${(v.drafts.search ?? '').trim()}”`,
+      isOn: query !== '' || v.open.search === true,
+      color: 'claude',
+      onPress: () => toggleField('search'),
     }
     const searchRow = (
       <Box key="search-row" flexDirection="column">
         <Box flexDirection="row" alignItems="center" gap="sm">
           <Box flexGrow={1} flexShrink={1}>
-            <Input
-              key={fieldKey('search')}
-              placeholder="Search by title, project or what you asked"
-              value={v.drafts.search ?? ''}
-              onInput={value => void setDraft('search', value)}
-              onSubmit={value => void setDraft('search', value)}
-            />
+            {isPopover ? pill(searchToggle) : searchField}
           </Box>
           {pill(filterToggle)}
         </Box>
@@ -1582,7 +1647,7 @@ export const register: Register = on => {
       label: 'Help',
       isOn: v.open.help === true,
       svg: icon(`<circle cx='11' cy='9' r='6.6' fill='none' stroke='${ICON_GREY}' stroke-width='1.4'/><path d='M8.9 7.4a2.1 2.1 0 1 1 3 1.9c-.6.3-.9.7-.9 1.3v.3' fill='none' stroke='${ICON_GREY}' stroke-width='1.4' stroke-linecap='round'/><circle cx='11' cy='12.6' r='.85' fill='${ICON_GREY}'/>`),
-      onPress: () => togglePopup('help'),
+      onPress: () => togglePopover('help'),
     }
     // One line of the help panel: the thing in its own colour, then what it means.
     const helpLine = (label: string, text: string, color?: string) => (
@@ -1635,7 +1700,7 @@ export const register: Register = on => {
               note or sends a message; Shift+Enter starts a new line.
             </Text>
           </Box>
-          {pill({ key: 'help-close', label: 'Close', kind: 'quiet', onPress: () => togglePopup('help') })}
+          {pill({ key: 'help-close', label: 'Close', kind: 'quiet', onPress: () => togglePopover('help') })}
         </Box>
       </Box>,
     )
@@ -1655,9 +1720,32 @@ export const register: Register = on => {
       </Box>
     )
 
+    // Drawn first in the intro, under column-reverse, so it paints over the whole desk.
+    const typingCard = snap.cards.find(c => typingKey === 'note:' + c.sid || typingKey === 'msg:' + c.sid)
+    const typingCall = snap.pending.find(d => typingKey === 'reason:' + d.id)
+    const typingSlot =
+      typingKey === 'search'
+        ? typingBox('search', 'Search sessions', 'Narrows the sessions as you type. A decision or question waiting on you always shows.', 'claude', [
+            searchField,
+            actionRow('search-act', [], [
+              ...(query === '' ? [] : [{ key: 'search-clear', label: 'Clear', kind: 'quiet' as const, onPress: () => setDraft('search', '') }]),
+              { key: 'search-close', label: 'Done', kind: 'filled', onPress: () => closePopover('search') },
+            ]),
+          ])
+        : typingCall !== undefined
+          ? typingBox('reason:' + typingCall.id, `✕ Deny ${typingCall.tool} in “${titleOf(typingCall.sid)}”`, 'The agent reads your reason.', 'permission', [
+              reasonField(typingCall),
+              actionRow('reason-act-' + typingCall.id, [], [
+                { key: 'cancel-reason:' + typingCall.id, label: 'Cancel', kind: 'quiet', onPress: () => closePopover('reason:' + typingCall.id) },
+                { key: 'deny-reason:' + typingCall.id, label: '✕ Deny', kind: 'filled', onPress: () => decide(typingCall, 'deny') },
+              ]),
+            ])
+          : typingCard !== undefined && composer(typingCard, typingKey?.startsWith('note:') === true ? 'note' : 'msg')
+
     return stack('desk', 'lg', [
       stack('top', 'xs', [
-        <Box key="intro" flexDirection="column">
+        <Box key="intro" flexDirection="column-reverse">
+          {v.open.help === true && helpPanel}
           <Box flexDirection="row" alignItems="center" gap="sm">
             <Box flexGrow={1} flexShrink={1}>
               <Text size="footnote" dimColor>
@@ -1666,7 +1754,7 @@ export const register: Register = on => {
             </Box>
             {pill(helpToggle)}
           </Box>
-          {v.open.help === true && helpPanel}
+          {typingSlot}
         </Box>,
         <Box key="stats" flexDirection="row" flexWrap="wrap" gap="md">
           {stat(workingCount, 'working', 'claude')}

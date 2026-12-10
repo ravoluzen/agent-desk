@@ -79,7 +79,8 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
 
   // Desktop last: the focus check at the end leaves the activity button under a new key.
   for (const surface of ['terminal', 'vscode', 'mobile', 'desktop'] as const) {
-    const ui = await $.ui.mount({ ...PANE, surface })
+    // Scrolled down a little: the desktop's text field floats at the top of the view, wherever that is.
+    const ui = await $.ui.mount({ ...PANE, surface, props: { ...PANE.props, scroll: { offset: 12, bodyRows: 40 } } })
     expect((await ui.find({ type: 'Text', text: /WAITING ON YOU/ })) !== undefined).toBe(true)
     expect((await ui.find({ type: 'Text', text: /git push/ }))?.text).toBe('Bash: git push')
     expect((await ui.find({ type: 'Text', text: /check the PR first/ })) !== undefined).toBe(true)
@@ -104,7 +105,13 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     await ui.press({ key: 'help-btn' })
     await ui.press({ key: 'help-btn' })
     expect(await ui.find({ type: 'Text', text: /Only you see it/ })).toBe(undefined)
-    // Search narrows the sessions, not the decisions; Clear filters brings them back.
+    // Search narrows the sessions, not the decisions; Clear filters brings them back. On the desktop the
+    // desk holds no text field at rest: the search field opens at the top, ready to type in.
+    if (surface === 'desktop') {
+      expect((await ui.findAll({ type: 'Input' })).length).toBe(0)
+      await ui.press({ key: 'search-btn' })
+      expect((await ui.find({ type: 'Input', key: 'search' }))?.props.autoFocus).toBe(true)
+    }
     await ui.input({ key: 'search', text: 'zzz', kind: 'change' })
     expect((await ui.find({ type: 'Text', text: /Nothing active in the last week matches/ })) !== undefined).toBe(true)
     expect(await ui.find({ type: 'Text', text: /check the PR first/ })).toBe(undefined)
@@ -131,10 +138,25 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     expect((await ui.find({ type: 'Text', text: /Message to/ })) !== undefined).toBe(true)
     // The desktop app draws a field's submit label as a button: there Send and ✕ Deny are the only ones.
     const fields = (await ui.findAll({ type: 'Input' })).filter(f => /^(msg:other-sid|reason:t2)/.test(String(f.key)))
-    expect(fields.length).toBe(2)
+    expect(fields.length).toBe(surface === 'desktop' ? 1 : 2)
     for (const field of fields) expect(field.props.submitLabel === undefined).toBe(surface === 'desktop')
+    // On the desktop the message box floats over the cards at the top of the view.
+    const boxes = await ui.findAll({ type: 'Box' })
+    expect(boxes.some(b => b.props.position === 'absolute' && b.props.top === 12.4)).toBe(surface === 'desktop')
+    // There its card is tinted, so you can tell which session you are writing to.
+    expect((await ui.find({ type: 'Box', key: 'c-other-sid' }))?.props.backgroundColor === '#48968c38').toBe(surface === 'desktop')
     await ui.press({ key: 'cancel-msg:other-sid' })
     expect(await ui.find({ type: 'Text', text: /Message to/ })).toBe(undefined)
+    if (surface === 'desktop') {
+      // A held call's reason opens at the top too, and opening another field closes it: one at most.
+      expect((await ui.findAll({ type: 'Input' })).length).toBe(0)
+      await ui.press({ key: 'reason-btn:t2' })
+      expect((await ui.find({ type: 'Input', key: 'reason:t2' }))?.props.autoFocus).toBe(true)
+      await ui.press({ key: 'note-btn:other-sid' })
+      expect((await ui.findAll({ type: 'Input' })).map(f => f.key)).toEqual(['note:other-sid'])
+      await ui.press({ key: 'cancel-note:other-sid' })
+      expect((await ui.findAll({ type: 'Input' })).length).toBe(0)
+    }
     // In VS Code and Cursor only the main action is a blue (primary) native button.
     if (surface === 'vscode') {
       expect((await ui.find({ type: 'Button', key: 'hide:other-sid' }))?.props.variant).toBe('secondary')
@@ -179,6 +201,10 @@ test('the desk draws sessions, a decision and a note; activity opens on demand',
     await $.ui.scroll({ component: 'Pane', requestId: 'agent-desk', offset: 2, by: 1, bodyRows: 40, contentRows: 60, origin: person })
     await ui.redraw()
     expect((await noteField()) !== undefined).toBe(true)
+    // Saving with the field focused closes it, focus going back to Add a note first.
+    await ui.input({ key: 'note:other-sid', text: 'after review', kind: 'change' })
+    await ui.press({ key: 'submit-note:other-sid' })
+    expect((await noteField()) === undefined).toBe(true)
     await ui.unmount()
   }
 })
