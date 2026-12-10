@@ -375,3 +375,75 @@ test('a session waiting on a question goes on top with its options; a pinned one
   expect((await ui.find({ type: 'Text', text: /PINNED · 2/ })) !== undefined).toBe(true)
   await ui.unmount()
 })
+
+test('a question asked in a session that loads the desk is answered from the desk', async ($, on) => {
+  const store = new Map<string, { value: unknown; version: number }>()
+  on('session.id', () => ({ value: 'self-sid' }))
+  on('session.info', () => ({ value: { transcriptPath: '', platform: 'macos' } }))
+  on('session.cwd', () => ({ value: '/work/my-app' }))
+  const clock = mock.clock(on, { now: NOW })
+  on('env.get', () => ({ value: undefined }))
+  on('fs.exists', () => ({ value: false }))
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('store.get', (_, e) => {
+    const ask = e as { key: string; isVersioned?: true }
+    const got = store.get(ask.key)
+
+    return ask.isVersioned === true ? { value: got?.value, version: got?.version ?? 0 } : { value: got?.value }
+  })
+  on('store.set', (_, e) => {
+    const ask = e as { key: string; value: unknown; ifVersion?: number }
+    const version = store.get(ask.key)?.version ?? 0
+    if (ask.ifVersion !== undefined && ask.ifVersion !== version) return { value: { isSet: false, version } }
+    store.set(ask.key, { value: ask.value, version: version + 1 })
+
+    return { value: { isSet: true, version: version + 1 } }
+  })
+  on('store.delete', (_, e) => {
+    store.delete((e as { key: string }).key)
+
+    return { value: { isDeleted: true, version: 0 } }
+  })
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.toast', () => ({ value: undefined }))
+  on('command.register', () => ({ value: { command: 'agent-desk' } }))
+  on('session.surfaces', () => ({ value: [] }))
+  on('ui.focus', { plugin: '*' }, () => ({}))
+  on('session.start', (_, e) => ({ cwd: (e as { cwd: string }).cwd }))
+  // The session's own dialog stays open: nobody answers it there.
+  on('tool.call', { tool: 'AskUserQuestion' }, () => new Promise(() => undefined))
+
+  await $.session.start({ cwd: '/work/my-app', surface: null, isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE, surface: 'desktop' })
+  const option = (label: string) => ({ label, description: '' })
+
+  // One question, one pick: a tap answers it.
+  const db = { question: 'Which database should it use?', header: 'Database', options: [option('SQLite'), option('Postgres')], multiSelect: false }
+  const asked = $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'toolu_q1', questions: [db] })
+  await clock.advance(2000)
+  await ui.redraw()
+  expect((await ui.find({ type: 'Text', text: /Which database should it use\?/ })) !== undefined).toBe(true)
+  await ui.press({ key: 'answer:toolu_q1:0:1' })
+  await clock.advance(2000)
+  expect((await asked).result).toEqual({ questions: [db], answers: { 'Which database should it use?': 'Postgres' } })
+  await clock.advance(2000)
+  await ui.redraw()
+  expect(await ui.find({ type: 'Text', text: /Which database should it use\?/ })).toBe(undefined)
+
+  // Two questions wait for Send; Other opens over the top of the view and its text joins the picks.
+  const style = { question: 'Which style?', header: 'Style', options: [option('Tabs'), option('Spaces')], multiSelect: false }
+  const tools = { question: 'Which tools?', header: 'Tools', options: [option('Lint'), option('Format')], multiSelect: true }
+  const second = $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'toolu_q2', questions: [style, tools] })
+  await clock.advance(2000)
+  await ui.redraw()
+  await ui.press({ key: 'answer:toolu_q2:0:1' })
+  await ui.press({ key: 'answer:toolu_q2:1:0' })
+  await ui.press({ key: 'other-btn:toolu_q2:1' })
+  await ui.input({ key: 'other:toolu_q2:1', text: 'Typecheck', kind: 'change' })
+  await ui.press({ key: 'use-other:toolu_q2:1' })
+  expect((await ui.find({ type: 'Text', text: /✎ Typecheck/ })) !== undefined).toBe(true)
+  await ui.press({ key: 'send-answers:toolu_q2' })
+  await clock.advance(2000)
+  expect((await second).result).toEqual({ questions: [style, tools], answers: { 'Which style?': 'Spaces', 'Which tools?': 'Lint, Typecheck' } })
+  await ui.unmount()
+})

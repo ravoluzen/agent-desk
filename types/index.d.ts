@@ -54,9 +54,23 @@ export type Brief = {
 
 // What a session is waiting for you to answer: a question it asked with options (AskUserQuestion),
 // or a plan for you to approve (ExitPlanMode). Read from its transcript: the call has no result yet.
+// `id` is the call's id. A desk can answer it when the session waits on it in $.store (OpenQuestion).
 export type Ask = {
   kind: 'question' | 'plan'
-  questions: { question: string; options: string[] }[]
+  questions: { question: string; options: string[]; multiSelect?: boolean }[]
+  id?: string
+  isAnswerable?: boolean
+}
+
+// A question a session that loads the desk is asking, kept in $.store under `question:<id>` while
+// its own dialog is open. Any desk answers it by writing `answers` (question text to the answer,
+// several picks comma-joined); whichever answers first, that dialog or a desk, wins.
+export type OpenQuestion = {
+  id: string
+  sid: string
+  at: number
+  questions: { question: string; options: string[]; multiSelect: boolean }[]
+  answers?: Record<string, string>
 }
 
 // One session from the last 7 days, merged from its transcript, the desktop

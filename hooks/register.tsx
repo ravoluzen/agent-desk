@@ -10,6 +10,7 @@ import type {
   DeskSession,
   DeskStatus,
   Note,
+  OpenQuestion,
   Range,
   Snapshot,
   View,
@@ -21,10 +22,11 @@ import type {
 // sessions share: that is what makes live activity, holds and decisions work.
 const DESK = 'agent-desk'
 // The `open` keys of the desk's popovers and text boxes, of which one is open at a time.
-const POPOVER_KEY = /^(help|filters|search|note:|msg:|reason:)/
+const POPOVER_KEY = /^(help|filters|search|note:|msg:|reason:|other:)/
 const HOLD_PANE = 'hold-'
 const SESSION_KEY = 'session:'
 const DECISION_KEY = 'decision:'
+const QUESTION_KEY = 'question:'
 const BRIEF_KEY = 'brief:'
 const NOTES_KEY = 'notes'
 const HELD_KEY = 'held'
@@ -94,7 +96,7 @@ const TINT = {
 }
 type Tone = keyof typeof TINT
 // On the desktop the card a text field is open for, in the colour of the field's heading, stronger.
-const TYPING_TINT = { note: '#e0a82238', msg: '#48968c38', reason: '#5769f738' }
+const TYPING_TINT = { note: '#e0a82238', msg: '#48968c38', permission: '#5769f738' }
 
 const EMPTY: Snapshot = {
   self: '',
@@ -152,6 +154,9 @@ let isBriefing = false
 let lastScan = 0
 let lastBeat = 0
 const transcripts = new Map<string, Transcript>()
+// Questions this desk has seen waiting in $.store. Once one leaves the store it was answered, though the
+// session's transcript, read every SCAN_MS, may still show it as open.
+const seenQuestions = new Set<string>()
 // The desktop app keeps the element holding focus in view whenever the desk redraws, so a clicked
 // button pulled the pane back to it as session updates redrew the desk while you scrolled away. When
 // you scroll, that element is drawn under a new key: it leaves the tree and focus goes with it.
@@ -270,19 +275,25 @@ function textOf(row: Row): string {
   return clean.startsWith('<') ? '' : clean
 }
 
-function askOf(use: Row): Ask {
-  if (use.name !== 'AskUserQuestion') return { kind: 'plan', questions: [] }
-  const questions: Row[] = Array.isArray(use.input?.questions) ? use.input.questions : []
+// The questions of an AskUserQuestion call, as the desk shows them. The question text stays whole:
+// an answer is keyed by it.
+function questionsOf(input: Row | undefined): OpenQuestion['questions'] {
+  const questions: Row[] = Array.isArray(input?.questions) ? input.questions : []
 
-  return {
-    kind: 'question',
-    questions: questions.map(q => ({
-      question: oneLine(String(q?.question ?? ''), 200),
-      options: (Array.isArray(q?.options) ? (q.options as Row[]) : [])
-        .map(o => oneLine(String(o?.label ?? ''), 80))
-        .filter(label => label !== ''),
-    })),
-  }
+  return questions.map(q => ({
+    question: String(q?.question ?? ''),
+    options: (Array.isArray(q?.options) ? (q.options as Row[]) : [])
+      .map(o => oneLine(String(o?.label ?? ''), 80))
+      .filter(label => label !== ''),
+    multiSelect: q?.multiSelect === true,
+  }))
+}
+
+function askOf(use: Row): Ask {
+  const id = String(use.id)
+  if (use.name !== 'AskUserQuestion') return { kind: 'plan', questions: [], id }
+
+  return { kind: 'question', questions: questionsOf(use.input), id }
 }
 
 function parseTail(sid: string, mtime: number, text: string, isCut: boolean, before?: Transcript): Transcript {
@@ -301,7 +312,7 @@ function parseTail(sid: string, mtime: number, text: string, isCut: boolean, bef
   }
   let aiTitle = ''
   let customTitle = ''
-  let pendingAsk: { id: string; ask: Ask } | undefined
+  let pendingAsk: Ask | undefined
   const turns: string[] = []
   for (const line of lines) {
     if (line === '') continue
@@ -323,7 +334,7 @@ function parseTail(sid: string, mtime: number, text: string, isCut: boolean, bef
     if (row.isSidechain !== true && Array.isArray(row.message?.content)) {
       for (const block of row.message.content as Row[]) {
         if (block?.type === 'tool_result' && block.tool_use_id === pendingAsk?.id) pendingAsk = undefined
-        if (block?.type === 'tool_use' && ASK_TOOLS.has(String(block.name))) pendingAsk = { id: String(block.id), ask: askOf(block) }
+        if (block?.type === 'tool_use' && ASK_TOOLS.has(String(block.name))) pendingAsk = askOf(block)
       }
     }
     if (words === '') continue
@@ -338,7 +349,7 @@ function parseTail(sid: string, mtime: number, text: string, isCut: boolean, bef
   }
   found.title = customTitle || aiTitle || (before?.title ?? '')
   found.context = turns.slice(-6).join('\n\n').slice(-6000)
-  found.ask = pendingAsk?.ask
+  found.ask = pendingAsk
 
   return found
 }
@@ -524,6 +535,7 @@ async function refresh($: Dollar): Promise<void> {
 
     const desks = new Map<string, DeskSession>()
     const pending: Decision[] = []
+    const asking = new Map<string, OpenQuestion>()
     const briefs: Record<string, Brief> = {}
     for (const key of await $.store.keys()) {
       if (key.startsWith(SESSION_KEY)) {
@@ -542,6 +554,16 @@ async function refresh($: Dollar): Promise<void> {
           continue
         }
         if (d.verdict === undefined) pending.push(d)
+      } else if (key.startsWith(QUESTION_KEY)) {
+        const q = (await $.store.get(key)) as OpenQuestion | undefined
+        if (q === undefined) continue
+        // The asking session deletes it once answered; one left behind by a session that died goes too.
+        if (now - q.at > DAY_MS) {
+          await $.store.delete(key)
+          continue
+        }
+        seenQuestions.add(q.id)
+        if (q.answers === undefined) asking.set(q.sid, q)
       } else if (key.startsWith(BRIEF_KEY)) {
         const b = (await $.store.get(key)) as Brief | undefined
         if (b !== undefined) briefs[key.slice(BRIEF_KEY.length)] = b
@@ -553,6 +575,14 @@ async function refresh($: Dollar): Promise<void> {
       for (const id of cliIds) desktop.set(id, record)
     }
 
+    // A question waiting in the store is answered here; one a transcript shows is read-only, unless the
+    // store had it once (it was answered since).
+    const askFor = (sid: string, ask?: Ask): Ask | undefined => {
+      const q = asking.get(sid)
+      if (q !== undefined) return { kind: 'question', questions: q.questions, id: q.id, isAnswerable: true }
+
+      return ask?.id !== undefined && seenQuestions.has(ask.id) ? undefined : ask
+    }
     const cards: Card[] = []
     const listed = new Set<string>()
     for (const t of transcripts.values()) {
@@ -574,7 +604,7 @@ async function refresh($: Dollar): Promise<void> {
         lastAsk: oneLine(t.lastAsk, 200),
         brief: d?.status || b?.text || oneLine(t.lastReply, 240),
         needsAction: d?.needsAction ?? '',
-        ask: t.ask,
+        ask: askFor(t.sid, t.ask),
         isLive: t.sid === self || (desk?.seenAt ?? 0) > now - LIVE_MS,
         isWorking: now - t.mtime < WORKING_MS || last?.status === 'running' || last?.status === 'waiting',
         hasDesk: desk !== undefined,
@@ -600,6 +630,7 @@ async function refresh($: Dollar): Promise<void> {
         lastAsk: '',
         brief: '',
         needsAction: '',
+        ask: askFor(desk.sid),
         isLive: desk.sid === self || (desk.seenAt ?? 0) > now - LIVE_MS,
         isWorking: last?.status === 'running' || last?.status === 'waiting',
         hasDesk: true,
@@ -756,6 +787,35 @@ export const register: Register = on => {
       await patchEvent($, sid, event.id, { status: 'running', reason })
     }
 
+    // A question waits on this session's own dialog and on every desk at once: the first to answer wins,
+    // and the dialog is dropped when a desk was first (the hook settles before what it called).
+    if (e.tool === 'AskUserQuestion') {
+      const key = QUESTION_KEY + event.id
+      const open: OpenQuestion = { id: event.id, sid, at: event.at, questions: questionsOf(e as unknown as Row) }
+      await $.store.set(key, open as never)
+      let ticker: { cancel: () => void } | undefined
+      const fromDesk = new Promise<Record<string, string>>(resolve => {
+        ticker = $.clock.every(1000, () => {
+          void ($.store.get(key) as Promise<OpenQuestion | undefined>).then(q => (q?.answers === undefined ? undefined : resolve(q.answers)))
+        })
+      })
+      try {
+        const first = await Promise.race([next(e).then(ran => ({ ran })), fromDesk.then(answers => ({ answers }))])
+        if ('answers' in first) {
+          await patchEvent($, sid, event.id, { status: 'done' })
+
+          return { result: { questions: e.questions, answers: first.answers } }
+        }
+        const status: DeskStatus = first.ran.deny !== undefined ? 'denied' : first.ran.isError === true ? 'error' : 'done'
+        await patchEvent($, sid, event.id, { status })
+
+        return first.ran
+      } finally {
+        ticker?.cancel()
+        await $.store.delete(key)
+      }
+    }
+
     const ran = await next(e)
     const status: DeskStatus = ran.deny !== undefined ? 'denied' : ran.isError === true ? 'error' : 'done'
     await patchEvent($, sid, event.id, { status })
@@ -809,7 +869,7 @@ export const register: Register = on => {
     // goes back to the button that opened the field, and only then does the field go.
     const closePopover = async (key: string) => {
       if (isPopover) {
-        const opener = key === 'search' ? 'search-btn' : key.replace(/^(note|msg|reason):/, '$1-btn:')
+        const opener = key === 'search' ? 'search-btn' : key.replace(/^(note|msg|reason|other):/, '$1-btn:')
         await $.ui.focus({ requestId: DESK, key: focusKey(opener) }).catch(() => undefined)
       }
       await close(key)
@@ -1078,7 +1138,7 @@ export const register: Register = on => {
     }
     const isPopover = isBoxButton && isDesk
     // On the desktop the one text field open, over the top of the view (typingSlot).
-    const typingKey = isPopover ? Object.keys(v.open).find(key => v.open[key] === true && /^(search|note:|msg:|reason:)/.test(key)) : undefined
+    const typingKey = isPopover ? Object.keys(v.open).find(key => v.open[key] === true && /^(search|note:|msg:|reason:|other:)/.test(key)) : undefined
     const autoFocusOf = (key: string) => (autoFocusKey === key ? { autoFocus: true as const } : {})
 
     // On the desktop it floats at the top of the view: the window's first row, read again on every scroll.
@@ -1141,6 +1201,124 @@ export const register: Register = on => {
         ],
       )
     }
+    // Answering a question from the desk (Ask.isAnswerable). One question with one pick answers in a tap;
+    // otherwise picks wait in the view's drafts, one label a line under `pick:<id>:<question index>`,
+    // until Send. A typed answer (Other) is written under `other:<id>:<index>` and joins the picks.
+    const pickKey = (ask: Ask, i: number) => `pick:${ask.id}:${i}`
+    const otherKey = (ask: Ask, i: number) => `other:${ask.id}:${i}`
+    const picksIn = (drafts: Record<string, string>, ask: Ask, i: number) =>
+      (drafts[pickKey(ask, i)] ?? '').split('\n').filter(one => one !== '')
+    const isOneTap = (ask: Ask) => ask.questions.length === 1 && ask.questions[0]?.multiSelect !== true
+    const answerAsk = async (c: Card, ask: Ask, answers: Record<string, string>) => {
+      // The pressed button goes with the question, and a focused element that goes sent the pane to the
+      // top: focus moves to the card's own Add a note first.
+      if (isPopover) await $.ui.focus({ requestId: DESK, key: focusKey('note-btn:' + c.sid) }).catch(() => undefined)
+      const isSent = await change<OpenQuestion>($, QUESTION_KEY + ask.id, q =>
+        q === undefined || q.answers !== undefined ? undefined : { ...q, answers },
+      )
+      if (isSent) {
+        await update($, view, cur => ({
+          ...cur,
+          drafts: Object.fromEntries(Object.entries(cur.drafts).filter(([key]) => key.split(':')[1] !== ask.id)),
+        }))
+      }
+      $.ui.toast(isSent ? `Answered “${c.title}”` : `“${c.title}” already has its answer`)
+      await refresh($)
+    }
+    const pickAnswer = async (c: Card, ask: Ask, i: number, label: string) => {
+      const q = ask.questions[i]
+      if (q === undefined) return
+      if (isOneTap(ask)) return answerAsk(c, ask, { [q.question]: label })
+      await update($, view, cur => {
+        const had = picksIn(cur.drafts, ask, i)
+        const picks = q.multiSelect !== true ? [label] : had.includes(label) ? had.filter(one => one !== label) : [...had, label]
+
+        return { ...cur, drafts: { ...cur.drafts, [pickKey(ask, i)]: picks.join('\n') } }
+      })
+    }
+    const sendAnswers = async (c: Card, ask: Ask) => {
+      const { drafts } = await read($, view)
+      const answers: Record<string, string> = {}
+      for (const [i, q] of ask.questions.entries()) {
+        const picks = picksIn(drafts, ask, i)
+        if (picks.length === 0) {
+          $.ui.toast(`Pick an answer to “${oneLine(q.question, 60)}” first`)
+
+          return
+        }
+        answers[q.question] = picks.join(', ')
+      }
+      await answerAsk(c, ask, answers)
+    }
+    const useOther = async (c: Card, ask: Ask, i: number) => {
+      const key = otherKey(ask, i)
+      const text = oneLine(await draftOf(key), 500)
+      if (text === '') return
+      await closePopover(key)
+      await setDraft(key, '')
+      await pickAnswer(c, ask, i, text)
+    }
+    const otherField = (c: Card, ask: Ask, i: number) => (
+      <Input
+        key={fieldKey(otherKey(ask, i))}
+        {...autoFocusOf(otherKey(ask, i))}
+        placeholder="Your own answer"
+        value={v.drafts[otherKey(ask, i)] ?? ''}
+        onInput={value => void setDraft(otherKey(ask, i), value)}
+        onSubmit={() => void useOther(c, ask, i)}
+        submitLabel={isBoxButton ? undefined : 'answer'}
+      />
+    )
+    const otherActions = (c: Card, ask: Ask, i: number) =>
+      actionRow('other-act:' + ask.id + ':' + i, [], [
+        { key: 'cancel-' + otherKey(ask, i), label: 'Cancel', kind: 'quiet', onPress: () => closePopover(otherKey(ask, i)) },
+        { key: 'use-' + otherKey(ask, i), label: isOneTap(ask) ? 'Answer' : 'Use this', kind: 'filled', onPress: () => useOther(c, ask, i) },
+      ])
+    const question = (c: Card, ask: Ask, q: Ask['questions'][number], i: number) => {
+      const picks = picksIn(v.drafts, ask, i)
+      const typed = picks.filter(one => q.options.includes(one) === false)
+
+      return (
+        <Box key={'q-' + c.sid + '-' + i} flexDirection="column" gap={down('xs')}>
+          <Text weight="semibold" maxLines={3}>
+            {q.question}
+          </Text>
+          {ask.isAnswerable !== true
+            ? q.options.map((label, j) => (
+                <Text key={'o-' + c.sid + '-' + i + '-' + j} size="footnote" wrap="truncate-end">
+                  ○ {label}
+                </Text>
+              ))
+            : actionRow('opts:' + ask.id + ':' + i, [
+                ...q.options.map((label, j): Action => ({
+                  key: `answer:${ask.id}:${i}:${j}`,
+                  label,
+                  isOn: picks.includes(label),
+                  color: 'permission',
+                  onPress: () => pickAnswer(c, ask, i, label),
+                })),
+                {
+                  key: `other-btn:${ask.id}:${i}`,
+                  label: 'Other…',
+                  kind: 'quiet',
+                  isOn: v.open[otherKey(ask, i)] === true,
+                  onPress: () => toggleField(otherKey(ask, i)),
+                },
+              ])}
+          {typed.map(one => (
+            <Text key={'typed-' + ask.id + '-' + i + '-' + one} size="footnote" color="permission">
+              ✎ {one}
+            </Text>
+          ))}
+          {isPopover === false && v.open[otherKey(ask, i)] === true && (
+            <Box key={'other-' + ask.id + '-' + i} flexDirection="column" gap={down('sm')}>
+              {otherField(c, ask, i)}
+              {otherActions(c, ask, i)}
+            </Box>
+          )}
+        </Box>
+      )
+    }
     const reasonField = (d: Decision) => (
       <Input
         key={fieldKey('reason:' + d.id)}
@@ -1160,7 +1338,7 @@ export const register: Register = on => {
         gap={down('sm')}
         borderStyle="round"
         borderColor="permission"
-        backgroundColor={typingKey === 'reason:' + d.id ? TYPING_TINT.reason : tint('permission')}
+        backgroundColor={typingKey === 'reason:' + d.id ? TYPING_TINT.permission : tint('permission')}
         paddingX="md"
         paddingY={down('sm')}
       >
@@ -1319,7 +1497,12 @@ export const register: Register = on => {
             ]
           : [pinAction]
 
-      const typingFor = typingKey === noteKey ? 'note' : typingKey === msgKey ? 'msg' : undefined
+      const ask = c.ask
+      const typingFor =
+        typingKey === noteKey ? 'note'
+        : typingKey === msgKey ? 'msg'
+        : typingKey?.startsWith(`other:${c.ask?.id}:`) === true ? 'permission'
+        : undefined
 
       return (
         <Box
@@ -1389,28 +1572,24 @@ export const register: Register = on => {
               )}
             </Box>
           )}
-          {c.ask !== undefined && (
+          {ask !== undefined && (
             <Box key={'ask-' + c.sid} flexDirection="column" gap={down('sm')} backgroundColor={tint('permission')} paddingX="sm" paddingY="xs">
-              {c.ask.kind === 'plan' ? (
+              {ask.kind === 'plan' ? (
                 <Text weight="semibold" color="permission">
                   It has a plan waiting for your approval.
                 </Text>
               ) : (
-                c.ask.questions.map((q, i) => (
-                  <Box key={'q-' + c.sid + '-' + i} flexDirection="column">
-                    <Text weight="semibold" maxLines={3}>
-                      {q.question}
-                    </Text>
-                    {q.options.map((label, j) => (
-                      <Text key={'o-' + c.sid + '-' + i + '-' + j} size="footnote" wrap="truncate-end">
-                        ○ {label}
-                      </Text>
-                    ))}
-                  </Box>
-                ))
+                ask.questions.map((q, i) => question(c, ask, q, i))
+              )}
+              {ask.isAnswerable === true && isOneTap(ask) === false && (
+                actionRow('send:' + ask.id, [], [{ key: 'send-answers:' + ask.id, label: 'Send answers', kind: 'filled', onPress: () => sendAnswers(c, ask) }])
               )}
               <Text size="footnote" dimColor>
-                Answer it in that session.
+                {ask.isAnswerable !== true
+                  ? 'Answer it in that session.'
+                  : isOneTap(ask)
+                    ? 'Pick one here or in that session.'
+                    : 'Pick an answer to each, then Send; or answer in that session.'}
               </Text>
             </Box>
           )}
@@ -1723,6 +1902,10 @@ export const register: Register = on => {
     // Drawn first in the intro, under column-reverse, so it paints over the whole desk.
     const typingCard = snap.cards.find(c => typingKey === 'note:' + c.sid || typingKey === 'msg:' + c.sid)
     const typingCall = snap.pending.find(d => typingKey === 'reason:' + d.id)
+    const [, typingAskId, typingIndex] = typingKey?.startsWith('other:') === true ? typingKey.split(':') : []
+    const typingAsker = snap.cards.find(c => typingAskId !== undefined && c.ask?.id === typingAskId)
+    const typingAsk = typingAsker?.ask
+    const typingQuestion = typingAsk?.questions[Number(typingIndex)]
     const typingSlot =
       typingKey === 'search'
         ? typingBox('search', 'Search sessions', 'Narrows the sessions as you type. A decision or question waiting on you always shows.', 'claude', [
@@ -1740,7 +1923,12 @@ export const register: Register = on => {
                 { key: 'deny-reason:' + typingCall.id, label: '✕ Deny', kind: 'filled', onPress: () => decide(typingCall, 'deny') },
               ]),
             ])
-          : typingCard !== undefined && composer(typingCard, typingKey?.startsWith('note:') === true ? 'note' : 'msg')
+          : typingAsker !== undefined && typingAsk !== undefined && typingQuestion !== undefined
+            ? typingBox(typingKey ?? '', `Your answer · ${typingAsker.title}`, typingQuestion.question, 'permission', [
+                otherField(typingAsker, typingAsk, Number(typingIndex)),
+                otherActions(typingAsker, typingAsk, Number(typingIndex)),
+              ])
+            : typingCard !== undefined && composer(typingCard, typingKey?.startsWith('note:') === true ? 'note' : 'msg')
 
     return stack('desk', 'lg', [
       stack('top', 'xs', [
